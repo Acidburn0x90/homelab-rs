@@ -611,7 +611,13 @@ fn cmd_list(args: &[String]) {
         .collect();
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+        match serde_json::to_string_pretty(&filtered) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("vault-ctl: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         for e in filtered {
             println!(
@@ -683,7 +689,13 @@ fn cmd_find(args: &[String]) {
 
     let hits = find_tools(&entries, &query, limit);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&hits).unwrap());
+        match serde_json::to_string_pretty(&hits) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("vault-ctl: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         for h in hits {
             println!(
@@ -781,7 +793,13 @@ fn cmd_verify(args: &[String]) {
     };
 
     if opts.as_json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("vault-ctl: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         for c in &report.checks {
             let status = if c.passed { "PASS" } else { "FAIL" };

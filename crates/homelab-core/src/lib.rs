@@ -655,7 +655,9 @@ pub fn html_to_clean_text(html: &str, max_chars: usize) -> String {
         }
 
         // Copy UTF-8 char safely.
-        let ch = html[i..].chars().next().unwrap();
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
         stripped.push(ch);
         i += ch.len_utf8();
     }
@@ -781,7 +783,9 @@ fn decode_html_entities(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

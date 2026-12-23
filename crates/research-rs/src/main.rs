@@ -4946,7 +4946,13 @@ fn cmd_cite(args: &[String]) {
             "sources": sources,
             "citations": citations,
         });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("research-rs: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         println!("{citations}");
     }
@@ -5000,7 +5006,13 @@ async fn cmd_ground(cfg: &Config, args: &[String]) {
 
     let out = run_ground(cfg, &query, limit).await;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        match serde_json::to_string_pretty(&out) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("research-rs: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         println!(
             "# Tier 0 Grounding ({} ms): {}\n",
@@ -5139,7 +5151,13 @@ async fn cmd_brief(cfg: &Config, args: &[String]) {
     )
     .await;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        match serde_json::to_string_pretty(&out) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("research-rs: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         println!("{}", out.brief_markdown);
         let raw_cands = out
@@ -5342,7 +5360,13 @@ async fn cmd_deep(cfg: &Config, args: &[String]) {
     };
 
     if parsed.as_json {
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        match serde_json::to_string_pretty(&out) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("research-rs: failed to serialize json: {err}");
+                process::exit(1);
+            }
+        }
     } else {
         println!(
             "# Tier 2 Deep Dossier ({} ms)\n- Topic: {}\n- Domain: `{}`\n- Note: `{}`\n- Unique URLs: {}\n- Status: `{}` (confidence {:.3})",

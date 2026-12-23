@@ -148,6 +148,10 @@ jobs:
           print(f"Zero-PII / Secret / Tailscale-IP scan clean across {len(tracked)} tracked files.")
           PY
 
+      - name: Enforce Rust file-size limits and non-regression ratchet
+        shell: bash
+        run: ./scripts/check_line_limits.sh
+
       - name: Cache RustSec advisory databases
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

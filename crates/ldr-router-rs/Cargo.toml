@@ -19,3 +19,6 @@ url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
+
+[lints]
+workspace = true

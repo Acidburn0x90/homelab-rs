@@ -9,3 +9,6 @@ publish.workspace = true
 homelab-core = { path = "../homelab-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[lints]
+workspace = true

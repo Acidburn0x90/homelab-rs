@@ -7,3 +7,6 @@ publish.workspace = true
 
 [dependencies]
 homelab-core = { path = "../homelab-core" }
+
+[lints]
+workspace = true

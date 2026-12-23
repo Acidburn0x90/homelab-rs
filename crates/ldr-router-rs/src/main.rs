@@ -2842,11 +2842,28 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = sigint.recv() => {},
-            _ = sigterm.recv() => {},
+        match (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
+            (Ok(mut sigint), Ok(mut sigterm)) => {
+                tokio::select! {
+                    _ = sigint.recv() => {},
+                    _ = sigterm.recv() => {},
+                }
+            }
+            (Ok(mut sigint), Err(err)) => {
+                eprintln!("[ldr-router-rs] SIGTERM handler unavailable: {err}");
+                let _ = sigint.recv().await;
+            }
+            (Err(err), Ok(mut sigterm)) => {
+                eprintln!("[ldr-router-rs] SIGINT handler unavailable: {err}");
+                let _ = sigterm.recv().await;
+            }
+            (Err(err1), Err(err2)) => {
+                eprintln!("[ldr-router-rs] signal handlers unavailable: {err1}; {err2}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2910,11 +2927,17 @@ fn main() {
             }
         }
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime")
-        .block_on(run_server());
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] failed to build tokio runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    rt.block_on(run_server());
 }
 
 async fn run_server() {
@@ -2944,16 +2967,23 @@ async fn run_server() {
     let allow_unauth = env::var("ROUTER_ALLOW_UNAUTH")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(16)
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] failed to build reqwest client: {err}");
+            std::process::exit(1);
+        }
+    };
     let state = AppState {
         backends: load_backends_from_env(),
-        client: reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(3))
-            .tcp_keepalive(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(16)
-            .build()
-            .expect("reqwest client"),
+        client,
         activity: ActivityTracker::new(),
         cookies_dir,
         searxng_url: sx_url,
@@ -2992,16 +3022,34 @@ async fn run_server() {
         });
     }
 
-    let addr_main: SocketAddr = format!("{host}:{port}").parse().expect("ROUTER_PORT addr");
-    let addr_sx: SocketAddr = format!("{host}:{sx_port}")
-        .parse()
-        .expect("SEARXNG_PROXY_PORT addr");
-    let l_main = tokio::net::TcpListener::bind(addr_main)
-        .await
-        .expect("bind router");
-    let l_sx = tokio::net::TcpListener::bind(addr_sx)
-        .await
-        .expect("bind searxng proxy");
+    let addr_main: SocketAddr = match format!("{host}:{port}").parse() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] invalid ROUTER_PORT addr '{host}:{port}': {err}");
+            std::process::exit(1);
+        }
+    };
+    let addr_sx: SocketAddr = match format!("{host}:{sx_port}").parse() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] invalid SEARXNG_PROXY_PORT addr '{host}:{sx_port}': {err}");
+            std::process::exit(1);
+        }
+    };
+    let l_main = match tokio::net::TcpListener::bind(addr_main).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] failed to bind router on {addr_main}: {err}");
+            std::process::exit(1);
+        }
+    };
+    let l_sx = match tokio::net::TcpListener::bind(addr_sx).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("[ldr-router-rs] failed to bind searxng proxy on {addr_sx}: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let auth_mode = if state
         .router_api_key

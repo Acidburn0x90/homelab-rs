@@ -148,6 +148,16 @@ jobs:
           print(f"Zero-PII / Secret / Tailscale-IP scan clean across {len(tracked)} tracked files.")
           PY
 
+      - name: Cache RustSec advisory databases
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/advisory-db
+            ~/.cargo/advisory-dbs
+          key: advisory-db-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            advisory-db-${{ runner.os }}-
+
       - name: RustSec CVE Audit (pinned cargo-audit v0.23.0)
         shell: bash
         run: |

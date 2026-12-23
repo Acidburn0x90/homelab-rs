@@ -2,6 +2,8 @@
 name = "atlas-rs"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 homelab-core = { path = "../homelab-core" }

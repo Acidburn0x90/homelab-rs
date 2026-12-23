@@ -1842,6 +1842,7 @@ fn classify_doc_mirror_host(host: &str) -> Option<(DocMirrorHostKind, &str)> {
             .strip_suffix(".org")
             .or_else(|| rest.strip_suffix(".io"))
             .or_else(|| rest.strip_suffix(".dev"))
+            .or_else(|| rest.strip_suffix(".sh"))
     {
         (DocMirrorHostKind::CustomDocs, p)
     } else {
@@ -3146,6 +3147,92 @@ mod tests {
                 |(_, c)| c.canonical_url == "https://docs.pydantic.dev/latest/concepts/models/"
             ),
             "custom docs.pydantic.dev must win canonical tie-break over RTD/GitHub Pages"
+        );
+    }
+
+    #[test]
+    fn test_custom_domain_sh_mirror_dedup_strict_project_matching() {
+        // docs.<project>.sh emits ONLY strict project-scoped keys and matches RTD/GitHub Pages.
+        let astral_sh = extract_doc_mirror_keys("https://docs.astral.sh/uv/concepts/projects/");
+        let astral_rtd = extract_doc_mirror_keys(
+            "https://astral.readthedocs.io/en/latest/uv/concepts/projects.html",
+        );
+        let astral_gh = extract_doc_mirror_keys(
+            "https://astral.github.io/docs/uv/concepts/projects/index.html",
+        );
+        assert_eq!(astral_sh, vec!["proj:astral/uv/concepts/projects"]);
+        assert!(astral_rtd.contains(&"proj:astral/uv/concepts/projects".to_string()));
+        assert!(astral_gh.contains(&"proj:astral/uv/concepts/projects".to_string()));
+
+        let ruff_sh = extract_doc_mirror_keys("https://docs.ruff.sh/en/stable/configuration/");
+        assert_eq!(ruff_sh, vec!["proj:ruff/configuration"]);
+
+        // Strict single-label project matching: reject multi-label & empty labels, isolate projects.
+        assert!(
+            extract_doc_mirror_keys("https://docs.foo.bar.sh/uv/concepts/projects/").is_empty(),
+            "multi-label docs.foo.bar.sh must be rejected"
+        );
+        assert!(
+            extract_doc_mirror_keys("https://docs..sh/uv/concepts/projects/").is_empty(),
+            "empty project label must be rejected"
+        );
+        let other_sh = extract_doc_mirror_keys("https://docs.otherproj.sh/uv/concepts/projects/");
+        assert_eq!(other_sh, vec!["proj:otherproj/uv/concepts/projects"]);
+        assert!(
+            other_sh.iter().all(|k| !astral_rtd.contains(k)),
+            "docs.otherproj.sh must never collide with astral.readthedocs.io"
+        );
+
+        // End-to-end dedup collapses docs.<project>.sh + RTD + GitHub Pages and prefers .sh.
+        let global_seen = HashSet::new();
+        let batches = vec![(
+            0,
+            vec![
+                SearchCandidate {
+                    canonical_url:
+                        "https://astral.readthedocs.io/en/latest/uv/concepts/projects.html"
+                            .to_string(),
+                    title: "Projects — Astral RTD".to_string(),
+                    snippet: "RTD uv projects.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.astral.sh/uv/concepts/projects/".to_string(),
+                    title: "Projects — Astral uv Documentation".to_string(),
+                    snippet: "Authoritative uv docs on .sh.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://astral.github.io/docs/uv/concepts/projects/index.html"
+                        .to_string(),
+                    title: "Projects — Astral GH".to_string(),
+                    snippet: "GH mirror.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.otherproj.sh/uv/concepts/projects/".to_string(),
+                    title: "OtherProj Projects".to_string(),
+                    snippet: "Distinct project on .sh.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ],
+        )];
+        let (merged, raw_count, _) = dedup_and_merge_candidates(batches, &global_seen);
+        assert_eq!(raw_count, 4);
+        assert_eq!(
+            merged.len(),
+            2,
+            "astral mirrors collapse to 1 while otherproj stays distinct"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|(_, c)| c.canonical_url == "https://docs.astral.sh/uv/concepts/projects/"),
+            "custom docs.astral.sh must win canonical tie-break over RTD/GitHub Pages"
         );
     }
 

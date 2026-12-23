@@ -1577,6 +1577,37 @@ fn load_backends_from_env() -> Vec<Backend> {
     load_backends_with(|k| env::var(k).ok())
 }
 
+fn resolve_backend_api_key<F>(
+    get_env: &F,
+    key_env: &str,
+    key_file_env: &str,
+    allow_local_fallback: bool,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let from_env = |name: &str| {
+        get_env(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let from_file_env = |name: &str| {
+        get_env(name)
+            .map(|p| read_secret_file(p.trim()))
+            .filter(|s| !s.is_empty())
+    };
+    from_env(key_env)
+        .or_else(|| from_file_env(key_file_env))
+        .or_else(|| {
+            if allow_local_fallback {
+                from_env("LOCAL_LLM_API_KEY").or_else(|| from_file_env("LOCAL_LLM_API_KEY_FILE"))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
 fn load_backends_with<F>(get_env: F) -> Vec<Backend>
 where
     F: Fn(&str) -> Option<String>,
@@ -1591,11 +1622,8 @@ where
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .max(1);
-        let p_key = get_env("PRIMARY_API_KEY")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                read_secret_file(&get_env("PRIMARY_API_KEY_FILE").unwrap_or_default())
-            });
+        let p_key =
+            resolve_backend_api_key(&get_env, "PRIMARY_API_KEY", "PRIMARY_API_KEY_FILE", true);
         out.push(Backend {
             name: "mainpc-mistral5".to_string(),
             base_url: p_url,
@@ -1623,11 +1651,12 @@ where
             .and_then(|s| s.parse().ok())
             .unwrap_or(2)
             .max(1);
+        let f_key = resolve_backend_api_key(&get_env, "FAST_API_KEY", "FAST_API_KEY_FILE", true);
         out.push(Backend {
             name: "mainpc-2060-qwen35".to_string(),
             base_url: f_url,
             model: get_env("FAST_MODEL").unwrap_or_else(|| "qwen3.5-4b-drafter".to_string()),
-            api_key: get_env("FAST_API_KEY").unwrap_or_default(),
+            api_key: f_key,
             timeout_s: get_env("FAST_TIMEOUT_S")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(120),
@@ -1650,11 +1679,13 @@ where
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .max(1);
+        let lp_key =
+            resolve_backend_api_key(&get_env, "LOWPOWER_API_KEY", "LOWPOWER_API_KEY_FILE", true);
         out.push(Backend {
             name: "homeserver-cpu-lowpower".to_string(),
             base_url: lp_url,
             model: get_env("LOWPOWER_MODEL").unwrap_or_else(|| "qwen3-1.7b-cpu".to_string()),
-            api_key: get_env("LOWPOWER_API_KEY").unwrap_or_default(),
+            api_key: lp_key,
             timeout_s: get_env("LOWPOWER_TIMEOUT_S")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(300),
@@ -1675,8 +1706,9 @@ where
     let fb_key_file = get_env("FALLBACK_API_KEY_FILE")
         .unwrap_or_else(|| "/run/secrets/fallback_api_key".to_string());
     let fb_key = get_env("FALLBACK_API_KEY")
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| read_secret_file(&fb_key_file));
+        .unwrap_or_else(|| read_secret_file(fb_key_file.trim()));
     if !fb_url.is_empty() && !fb_key.is_empty() {
         out.push(Backend {
             name: "cloud-fallback".to_string(),
@@ -1786,7 +1818,7 @@ fn build_response(
 }
 
 async fn probe_local_backend(client: &reqwest::Client, b: &Backend) -> bool {
-    if !b.api_key.is_empty() {
+    if b.name == "cloud-fallback" {
         return true; // Skip probe for remote API-key cloud endpoints
     }
     {
@@ -1798,12 +1830,11 @@ async fn probe_local_backend(client: &reqwest::Client, b: &Backend) -> bool {
         }
     }
     let url = format!("{}/models", b.base_url);
-    let ok = match client
-        .get(&url)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-    {
+    let mut rb = client.get(&url).timeout(Duration::from_secs(6));
+    if !b.api_key.is_empty() {
+        rb = rb.bearer_auth(&b.api_key);
+    }
+    let ok = match rb.send().await {
         Ok(r) => r.status().as_u16() < 500,
         Err(_) => false,
     };
@@ -4862,6 +4893,217 @@ mod tests {
         });
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0].base_url, "http://198.51.100.55:11435/v1");
+    }
+
+    #[test]
+    fn test_load_backends_fast_and_local_llm_api_key_file_precedence() {
+        let tmp = env::temp_dir().join(format!("ldr_router_rt34_keys_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let fast_file = tmp.join("fast_api_key");
+        let lowpower_file = tmp.join("lowpower_api_key");
+        let local_file = tmp.join("local_llm_api_key");
+        fs::write(&fast_file, "  fast-file-secret \n").unwrap();
+        fs::write(&lowpower_file, "lp-file-secret\n").unwrap();
+        fs::write(&local_file, "shared-local-secret\n").unwrap();
+
+        // 1. Unset keys stay empty (backward-compatible).
+        let unconfigured = load_backends_with(|k| match k {
+            "FAST_API_BASE" => Some("http://127.0.0.1:11437/v1".to_string()),
+            _ => None,
+        });
+        assert_eq!(unconfigured.len(), 2);
+        assert!(unconfigured[0].api_key.is_empty());
+        assert!(unconfigured[1].api_key.is_empty());
+
+        // 2. FAST_API_KEY_FILE and LOWPOWER_API_KEY_FILE populate trimmed keys.
+        let from_files = load_backends_with(|k| match k {
+            "FAST_API_BASE" => Some("http://127.0.0.1:11437/v1".to_string()),
+            "FAST_API_KEY_FILE" => Some(fast_file.to_string_lossy().to_string()),
+            "LOWPOWER_API_BASE" => Some("http://127.0.0.1:11436/v1".to_string()),
+            "LOWPOWER_API_KEY_FILE" => Some(lowpower_file.to_string_lossy().to_string()),
+            _ => None,
+        });
+        assert_eq!(from_files.len(), 3);
+        assert_eq!(from_files[1].name, "mainpc-2060-qwen35");
+        assert_eq!(from_files[1].api_key, "fast-file-secret");
+        assert_eq!(from_files[2].name, "homeserver-cpu-lowpower");
+        assert_eq!(from_files[2].api_key, "lp-file-secret");
+
+        // 3. Explicit FAST_API_KEY overrides FAST_API_KEY_FILE and LOCAL_LLM_API_KEY_FILE.
+        let env_override = load_backends_with(|k| match k {
+            "FAST_API_BASE" => Some("http://127.0.0.1:11437/v1".to_string()),
+            "FAST_API_KEY" => Some("  fast-env-override  ".to_string()),
+            "FAST_API_KEY_FILE" => Some(fast_file.to_string_lossy().to_string()),
+            "LOCAL_LLM_API_KEY_FILE" => Some(local_file.to_string_lossy().to_string()),
+            "FALLBACK_API_BASE" => Some("https://api.example.org/v1".to_string()),
+            "FALLBACK_API_KEY_FILE" => {
+                Some(tmp.join("nonexistent_fb_key").to_string_lossy().to_string())
+            }
+            _ => None,
+        });
+        // PRIMARY gets shared local fallback, FAST gets explicit override, cloud-fallback stays disabled.
+        assert_eq!(env_override.len(), 2);
+        assert_eq!(env_override[0].name, "mainpc-mistral5");
+        assert_eq!(env_override[0].api_key, "shared-local-secret");
+        assert_eq!(env_override[1].name, "mainpc-2060-qwen35");
+        assert_eq!(env_override[1].api_key, "fast-env-override");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_outbound_llm_bearer_auth_sent_when_configured_and_omitted_when_unset() {
+        let tmp = env::temp_dir().join(format!("ldr_router_rt34_outbound_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let fast_file = tmp.join("fast_api_key");
+        fs::write(&fast_file, "llama-rt34-token-xyz\n").unwrap();
+
+        let probe_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let chat_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let pa = probe_auths.clone();
+        let ca = chat_auths.clone();
+        let upstream = Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    let pa = pa.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        pa.lock().unwrap().push(auth);
+                        (StatusCode::OK, Json(json!({"data": []})))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap| {
+                    let ca = ca.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        ca.lock().unwrap().push(auth);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                        )
+                    }
+                }),
+            );
+        let l_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_up = l_up.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(l_up, upstream).await.unwrap();
+        });
+
+        let up_base = format!("http://127.0.0.1:{p_up}/v1");
+
+        // Case A: Configured via FAST_API_KEY_FILE -> Authorization: Bearer sent on probe & chat.
+        let backends_auth = load_backends_with(|k| match k {
+            "PRIMARY_API_BASE" => Some(String::new()),
+            "FAST_API_BASE" => Some(up_base.clone()),
+            "FAST_API_KEY_FILE" => Some(fast_file.to_string_lossy().to_string()),
+            _ => None,
+        });
+        assert_eq!(backends_auth.len(), 1);
+        let state_auth = AppState {
+            backends: backends_auth,
+            client: reqwest::Client::new(),
+            activity: ActivityTracker::new(),
+            cookies_dir: String::new(),
+            searxng_url: "http://127.0.0.1:1".to_string(),
+            searxng_sem: Arc::new(Semaphore::new(4)),
+            searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+            searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+            router_api_key: Arc::new(RwLock::new("rt-client-key".to_string())),
+            allow_unauth: false,
+        };
+        let l_rt1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_rt1 = l_rt1.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(l_rt1, router_app(state_auth)).await.unwrap();
+        });
+
+        let resp1 = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{p_rt1}/v1/chat/completions"))
+            .bearer_auth("rt-client-key")
+            .json(&json!({
+                "model": "qwen3.5-4b-drafter",
+                "stream": false,
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(
+            probe_auths.lock().unwrap().as_slice(),
+            &[Some("Bearer llama-rt34-token-xyz".to_string())],
+            "local probe must send Authorization: Bearer when FAST_API_KEY_FILE is configured"
+        );
+        assert_eq!(
+            chat_auths.lock().unwrap().as_slice(),
+            &[Some("Bearer llama-rt34-token-xyz".to_string())],
+            "outbound chat request must send Authorization: Bearer when configured"
+        );
+
+        // Case B: Unconfigured -> Authorization header omitted cleanly on probe & chat.
+        probe_auths.lock().unwrap().clear();
+        chat_auths.lock().unwrap().clear();
+        let backends_noauth = load_backends_with(|k| match k {
+            "PRIMARY_API_BASE" => Some(String::new()),
+            "FAST_API_BASE" => Some(up_base.clone()),
+            _ => None,
+        });
+        assert_eq!(backends_noauth.len(), 1);
+        let state_noauth = AppState {
+            backends: backends_noauth,
+            client: reqwest::Client::new(),
+            activity: ActivityTracker::new(),
+            cookies_dir: String::new(),
+            searxng_url: "http://127.0.0.1:1".to_string(),
+            searxng_sem: Arc::new(Semaphore::new(4)),
+            searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+            searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+            router_api_key: Arc::new(RwLock::new("rt-client-key".to_string())),
+            allow_unauth: false,
+        };
+        let l_rt2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_rt2 = l_rt2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(l_rt2, router_app(state_noauth)).await.unwrap();
+        });
+
+        let resp2 = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{p_rt2}/v1/chat/completions"))
+            .bearer_auth("rt-client-key")
+            .json(&json!({
+                "model": "qwen3.5-4b-drafter",
+                "stream": false,
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            probe_auths.lock().unwrap().as_slice(),
+            &[None],
+            "local probe must omit Authorization header when unconfigured"
+        );
+        assert_eq!(
+            chat_auths.lock().unwrap().as_slice(),
+            &[None],
+            "outbound chat request must omit Authorization header when unconfigured"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

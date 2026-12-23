@@ -2,6 +2,10 @@
 resolver = "2"
 members = ["crates/homelab-core", "crates/atlas-rs", "crates/ldr-router-rs", "crates/vault-ctl", "crates/research-rs"]
 
+[workspace.package]
+license = "Apache-2.0"
+publish = false
+
 [profile.release]
 opt-level = "z"
 lto = true

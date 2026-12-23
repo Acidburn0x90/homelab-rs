@@ -56,8 +56,10 @@ const MAX_REPAIR_CONCURRENCY: usize = 2;
 struct Config {
     fast_llm_url: String,
     fast_model: String,
+    fast_llm_api_key: Option<String>,
     primary_llm_url: String,
     primary_model: String,
+    primary_llm_api_key: Option<String>,
     router_url: Option<String>,
     router_api_key: Option<String>,
     status_path: PathBuf,
@@ -122,17 +124,58 @@ impl Config {
                             .join("research_rs_history.json")
                     })
             });
+        let resolve_secret = |key_envs: &[&str], file_envs: &[&str]| -> Option<String> {
+            for k in key_envs {
+                if let Some(v) = resolve_opt(k) {
+                    return Some(v);
+                }
+            }
+            for f in file_envs {
+                if let Some(path) = resolve_opt(f)
+                    && let Some(v) = read_trimmed_secret_file(Path::new(&path))
+                {
+                    return Some(v);
+                }
+            }
+            None
+        };
+        let fast_llm_api_key = resolve_secret(
+            &[
+                "RESEARCH_FAST_LLM_API_KEY",
+                "FAST_API_KEY",
+                "LOCAL_LLM_API_KEY",
+            ],
+            &[
+                "RESEARCH_FAST_LLM_API_KEY_FILE",
+                "FAST_API_KEY_FILE",
+                "LOCAL_LLM_API_KEY_FILE",
+            ],
+        );
+        let primary_llm_api_key = resolve_secret(
+            &[
+                "RESEARCH_PRIMARY_LLM_API_KEY",
+                "PRIMARY_API_KEY",
+                "LOCAL_LLM_API_KEY",
+            ],
+            &[
+                "RESEARCH_PRIMARY_LLM_API_KEY_FILE",
+                "PRIMARY_API_KEY_FILE",
+                "LOCAL_LLM_API_KEY_FILE",
+            ],
+        );
         Self {
             fast_llm_url: resolve_or(
                 "RESEARCH_FAST_LLM_URL",
                 "http://127.0.0.1:11437/v1/chat/completions",
             ),
             fast_model: resolve_or("RESEARCH_FAST_MODEL", "qwen3.5-4b-drafter"),
+            fast_llm_api_key,
             primary_llm_url: resolve_or(
                 "RESEARCH_PRIMARY_LLM_URL",
                 "http://127.0.0.1:11435/v1/chat/completions",
             ),
             primary_model: resolve_or("RESEARCH_PRIMARY_MODEL", "mistral-5-nano"),
+            primary_llm_api_key,
             router_url,
             router_api_key,
             status_path,
@@ -631,7 +674,7 @@ async fn call_fast_llm(
         payload["stream"] = json!(true);
         (router_url, cfg.router_api_key.as_deref())
     } else {
-        (cfg.fast_llm_url.as_str(), None)
+        (cfg.fast_llm_url.as_str(), cfg.fast_llm_api_key.as_deref())
     };
     call_chat_completion(client, url, bearer, &payload, FAST_LLM_TIMEOUT).await
 }
@@ -658,7 +701,10 @@ async fn call_primary_llm(
         payload["stream"] = json!(true);
         (router_url, cfg.router_api_key.as_deref())
     } else {
-        (cfg.primary_llm_url.as_str(), None)
+        (
+            cfg.primary_llm_url.as_str(),
+            cfg.primary_llm_api_key.as_deref(),
+        )
     };
     call_chat_completion(client, url, bearer, &payload, primary_llm_timeout()).await
 }
@@ -4999,8 +5045,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: brief_dir.join("status.json"),
@@ -5149,8 +5197,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: status_path.clone(),
@@ -5456,8 +5506,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: "http://127.0.0.1:1/unused".into(),
             fast_model: "qwen3.5-4b-drafter".into(),
+            fast_llm_api_key: None,
             primary_llm_url: "http://127.0.0.1:1/unused".into(),
             primary_model: "mistral-5-nano".into(),
+            primary_llm_api_key: None,
             router_url: Some(router_url),
             router_api_key: Some("router-secret-123".into()),
             status_path: dir.join("status.json"),
@@ -6296,8 +6348,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: vault.join("research_rs_live.json"),
@@ -6410,8 +6464,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: vault.join("research_rs_live.json"),
@@ -6821,8 +6877,10 @@ mod tests {
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: brief_dir.join("status.json"),
@@ -7989,8 +8047,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),
@@ -8182,8 +8242,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),
@@ -8781,8 +8843,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let cfg = Config {
             fast_llm_url: format!("{base}/fast/v1/chat/completions"),
             fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),
@@ -8860,5 +8924,156 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                 "{label}: repaired chapter bodies misaligned with headings"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_direct_local_llm_bearer_auth_configured_and_unconfigured() {
+        let dir = temp_vault_dir("direct_llm_bearer_rt34");
+        let fast_key_file = dir.join("fast_llm_key");
+        let primary_key_file = dir.join("primary_llm_key");
+        let shared_key_file = dir.join("local_llm_key");
+        fs::write(&fast_key_file, "direct-fast-secret\n").unwrap();
+        fs::write(&primary_key_file, "direct-primary-secret\n").unwrap();
+        fs::write(&shared_key_file, "direct-shared-secret\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        type AuthLog = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+        let seen_auths: AuthLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen_auths.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_inner = seen_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut lines = head.lines();
+                    let path = lines
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let auth = lines.find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    });
+                    seen_inner.lock().unwrap().push((path, auth));
+                    write_http_response(
+                        &mut stream,
+                        "application/json",
+                        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let client = build_http_client();
+        let empty_file = HashMap::new();
+
+        // 1. Configured via FAST_API_KEY_FILE & PRIMARY_API_KEY_FILE -> Authorization: Bearer sent.
+        let cfg_auth = Config::from_sources(
+            &dir,
+            |k| match k {
+                "RESEARCH_FAST_LLM_URL" => Some(format!("{base}/fast/v1/chat/completions")),
+                "RESEARCH_PRIMARY_LLM_URL" => Some(format!("{base}/primary/v1/chat/completions")),
+                "FAST_API_KEY_FILE" => Some(fast_key_file.to_string_lossy().to_string()),
+                "PRIMARY_API_KEY_FILE" => Some(primary_key_file.to_string_lossy().to_string()),
+                _ => None,
+            },
+            &empty_file,
+        );
+        let _ = call_fast_llm(&client, &cfg_auth, "sys", "hi", 16)
+            .await
+            .unwrap();
+        let _ = call_primary_llm(&client, &cfg_auth, "sys", "hi", 64, 16)
+            .await
+            .unwrap();
+
+        // 2. Shared LOCAL_LLM_API_KEY_FILE fallback -> applies to both direct fast and primary.
+        let cfg_shared = Config::from_sources(
+            &dir,
+            |k| match k {
+                "RESEARCH_FAST_LLM_URL" => Some(format!("{base}/fast-shared/v1/chat/completions")),
+                "RESEARCH_PRIMARY_LLM_URL" => {
+                    Some(format!("{base}/primary-shared/v1/chat/completions"))
+                }
+                "LOCAL_LLM_API_KEY_FILE" => Some(shared_key_file.to_string_lossy().to_string()),
+                _ => None,
+            },
+            &empty_file,
+        );
+        let _ = call_fast_llm(&client, &cfg_shared, "sys", "hi", 16)
+            .await
+            .unwrap();
+        let _ = call_primary_llm(&client, &cfg_shared, "sys", "hi", 64, 16)
+            .await
+            .unwrap();
+
+        // 3. Unconfigured -> omits Authorization header cleanly (backward-compatible).
+        let cfg_unauth = Config::from_sources(
+            &dir,
+            |k| match k {
+                "RESEARCH_FAST_LLM_URL" => Some(format!("{base}/fast-none/v1/chat/completions")),
+                "RESEARCH_PRIMARY_LLM_URL" => {
+                    Some(format!("{base}/primary-none/v1/chat/completions"))
+                }
+                _ => None,
+            },
+            &empty_file,
+        );
+        let _ = call_fast_llm(&client, &cfg_unauth, "sys", "hi", 16)
+            .await
+            .unwrap();
+        let _ = call_primary_llm(&client, &cfg_unauth, "sys", "hi", 64, 16)
+            .await
+            .unwrap();
+
+        server.abort();
+        let recorded = seen_auths.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    "/fast/v1/chat/completions".to_string(),
+                    Some("Bearer direct-fast-secret".to_string())
+                ),
+                (
+                    "/primary/v1/chat/completions".to_string(),
+                    Some("Bearer direct-primary-secret".to_string())
+                ),
+                (
+                    "/fast-shared/v1/chat/completions".to_string(),
+                    Some("Bearer direct-shared-secret".to_string())
+                ),
+                (
+                    "/primary-shared/v1/chat/completions".to_string(),
+                    Some("Bearer direct-shared-secret".to_string())
+                ),
+                ("/fast-none/v1/chat/completions".to_string(), None),
+                ("/primary-none/v1/chat/completions".to_string(), None),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

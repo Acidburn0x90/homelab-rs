@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
+
+jobs:
+  hygiene-and-audit:
+    name: Workflow Lint, Zero-PII & RustSec Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout homelab-rs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint workflows with pinned actionlint v1.7.12
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir" actionlint
+          "${tmp_dir}/actionlint"
+
+      - name: Deterministic Zero-PII, Secret & Tailscale-IP Scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tracked = [
+              p for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0") if p
+          ]
+
+          pii_salt = b"agy-kit-pii-gate-v1:"
+          pii_bloom = 0x3000008011028048
+          pii_lens = (5, 7, 8, 9, 10, 11, 12, 15, 21)
+          banned_digests = frozenset({
+              "099767fd12a291d82ba299528cf9cb8a2920eae4eba2c1f714f26a45f9a7e3c4",
+              "110e349b5c33227c185a84e13fd26a09694738df3faf097546c4b6a0cf1cc6f5",
+              "187130fb08d51d5bac8b0ea1770db2b6b7cb3703e12f06a583930fb033f09366",
+              "445e58cfb4f3538fe66a59cfcf5a11cf3d94794010a41082f88c8803b9ebe0c2",
+              "4d10c32c41c8793d172cd3be363909b5aeae2016f651671bee8d8289b42c3d8d",
+              "505bd543f2b31878e08f1c20a73e8c6acca19a8ed21e24c5d967e03d0334f746",
+              "6c3d62a1f04808c9b594ed727071185499e081ca85c470de9b4d82bd42d7e553",
+              "8989470d194d0d25c723f1835d42f5cf16af90d18bd504569684a590d4c9107c",
+              "da52636018f9169b94d6fc3c2084efe85ab3561d7dbf912af490c927ba9d3bf6",
+              "dccf9d9d692b5cfb2ff121c153ee8710b41903ec2a729110f95ea8c06519e868",
+              "e1617c37acf281e9bdb8f40f1f49c253250b2f920327ce7cdebf336638510279",
+              "f0f54dac875296cd02e57812cee99661f143a7cbc8ebdb1bf9c74f9ca9f83a68",
+          })
+
+          pk_pat = re.compile("-" * 5 + r"BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY" + "-" * 5)
+          detectors = (
+              ("private_key_header", pk_pat),
+              ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z\-_]{25,}\b")),
+              ("openai_or_anthropic_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}\b")),
+              ("github_pat", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+              ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9\-_]{20,}\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")),
+              ("ntfy_access_token", re.compile(r"\btk_[A-Za-z0-9]{24,}\b")),
+              ("tailscale_cgnat_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+              ("tailnet_hostname", re.compile(r"\b[a-z0-9-]+\.(?:tail[0-9a-z]{4,}(?:\.ts\.net)?|ts\.net)\b", re.IGNORECASE)),
+              ("personal_email", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com\b|example\.(?:com|org|net)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+          )
+          home_re = re.compile(r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9._-]+)")
+          allowed_home = frozenset({"sandbox"})
+
+          # Exact synthetic unit-test fixtures (hashed by rel_path:token so ci.yml contains zero literals).
+          exempt_fixture_hashes = frozenset({
+              "8d7757e0ee3ea7d027b1253d",
+              "1123edd65d40713d486d138b",
+              "a44bd4fe1c77270354f78ce5",
+              "764480e42d1b90b5f0000fe4",
+              "bbaf24248f03da6d8448aa2d",
+              "9094d41bcdaa95c8c02f9795",
+              "3a11af7957987a27c7be966a",
+              "a30ca21a612cbbb8878e64b0",
+              "703d118d70eabe6551f91c07",
+          })
+
+          findings = []
+          for rel in tracked:
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              text = p.read_bytes().decode("utf-8", errors="ignore")
+
+              for label, pat in detectors:
+                  for m in pat.finditer(text):
+                      fh = hashlib.sha256((rel + ":" + m.group(0)).encode("utf-8")).hexdigest()[:24]
+                      if fh in exempt_fixture_hashes:
+                          continue
+                      line_no = text.count("\n", 0, m.start()) + 1
+                      findings.append(f"{rel}:{line_no}: matched banned pattern '{label}'")
+
+              for m in home_re.finditer(text):
+                  if m.group(1).lower() not in allowed_home:
+                      line_no = text.count("\n", 0, m.start()) + 1
+                      findings.append(f"{rel}:{line_no}: hardcoded /home/<username> path detected")
+
+              lower = text.lower()
+              n = len(lower)
+              for i in range(0, max(0, n - pii_lens[0] + 1)):
+                  bit = ((ord(lower[i]) * 131) + ord(lower[i + 1])) & 63
+                  if not (pii_bloom & (1 << bit)):
+                      continue
+                  for wlen in pii_lens:
+                      end = i + wlen
+                      if end > n:
+                          break
+                      digest = hashlib.sha256(pii_salt + lower[i:end].encode("utf-8")).hexdigest()
+                      if digest in banned_digests:
+                          line_no = text.count("\n", 0, i) + 1
+                          findings.append(f"{rel}:{line_no}: matched banned personal identifier digest {digest[:12]}")
+
+          if findings:
+              for f in findings:
+                  print(f"::error::{f}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Zero-PII / Secret / Tailscale-IP scan clean across {len(tracked)} tracked files.")
+          PY
+
+      - name: RustSec CVE Audit (pinned cargo-audit v0.23.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUDIT_VERSION="0.23.0"
+          AUDIT_SHA256="b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/cargo-audit-x86_64-unknown-linux-gnu-v${AUDIT_VERSION}.tgz"
+          curl -fsSL \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-gnu-v${AUDIT_VERSION}.tgz" \
+            -o "$archive"
+          printf '%s  %s\n' "$AUDIT_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir"
+          "${tmp_dir}/cargo-audit-x86_64-unknown-linux-gnu-v${AUDIT_VERSION}/cargo-audit" audit -f Cargo.lock
+
+  rust:
+    name: Format, Clippy & Workspace Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout homelab-rs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace (cargo clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace

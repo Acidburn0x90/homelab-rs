@@ -206,10 +206,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     fs::create_dir_all(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -712,9 +709,7 @@ fn match_skip_open_tag(slice: &[u8]) -> Option<&'static [u8]> {
     }
     let rest = &slice[1..];
     for tag in SKIP_TAGS {
-        if rest.len() >= tag.len()
-            && rest[..tag.len()].eq_ignore_ascii_case(tag)
-        {
+        if rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag) {
             if rest.len() == tag.len() {
                 return Some(tag);
             }
@@ -746,10 +741,7 @@ fn advance_past_close_tag(bytes: &[u8], mut i: usize, tag: &[u8]) -> usize {
             && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
         {
             let after = i + 2 + tag.len();
-            if after == len
-                || bytes[after].is_ascii_whitespace()
-                || bytes[after] == b'>'
-            {
+            if after == len || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' {
                 let mut end = after;
                 while end < len && bytes[end] != b'>' {
                     end += 1;
@@ -845,8 +837,8 @@ pub fn evaluate_report_quality(markdown: &str, unique_urls: usize) -> QualityVer
     } else {
         (inline_citations as f64 / expected_cites).min(1.0)
     };
-    let raw_conf = 0.30 * word_score + 0.35 * url_score + 0.35 * cite_density
-        - 0.40 * failed_sections as f64;
+    let raw_conf =
+        0.30 * word_score + 0.35 * url_score + 0.35 * cite_density - 0.40 * failed_sections as f64;
     let confidence = (raw_conf.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
 
     let mut reasons = Vec::new();
@@ -1223,7 +1215,8 @@ pub fn parse_registry_toml(text: &str) -> Result<Vec<ToolEntry>, String> {
 
         let val_start = raw_val.trim_start();
         if key == "tags" {
-            let (tags, consumed_extra) = parse_toml_string_array(val_start, &lines[line_idx + 1..], lineno)?;
+            let (tags, consumed_extra) =
+                parse_toml_string_array(val_start, &lines[line_idx + 1..], lineno)?;
             entry.tags = tags;
             line_idx += 1 + consumed_extra;
             continue;
@@ -1564,12 +1557,12 @@ pub fn format_citations(
         return String::new();
     }
     let date = fallback_date.trim();
-    let fallback_year = if date.len() >= 4 && date.as_bytes()[..4].iter().all(|b| b.is_ascii_digit())
-    {
-        &date[..4]
-    } else {
-        "n.d."
-    };
+    let fallback_year =
+        if date.len() >= 4 && date.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()) {
+            &date[..4]
+        } else {
+            "n.d."
+        };
 
     match format {
         CitationFormat::BibTeX => sources
@@ -1628,7 +1621,10 @@ fn format_bibtex_entry(src: &ParsedSource, fallback_date: &str, fallback_year: &
 
 fn extract_arxiv_info(raw_url: &str) -> Option<(String, Option<String>)> {
     let parsed = Url::parse(raw_url).ok()?;
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
         return None;
     }
@@ -1717,10 +1713,7 @@ fn make_cite_key(label: &str, year: &str, index: usize) -> String {
     } else {
         clean_label
     };
-    let clean_year: String = year
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let clean_year: String = year.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let safe_year = if clean_year.is_empty() {
         "nd"
     } else {
@@ -1786,9 +1779,15 @@ mod tests {
         let doc = "\u{feff}---\n# comment line\nid: test-1\ntitle: \"Hello \\\"World\\\"\"\nsingle: 'it''s ok'\n\nplain: value: with: colon\n---\n# Heading\nBody text.\n";
         let (meta, body) = parse_frontmatter(doc);
         assert_eq!(meta.get("id").map(String::as_str), Some("test-1"));
-        assert_eq!(meta.get("title").map(String::as_str), Some("Hello \"World\""));
+        assert_eq!(
+            meta.get("title").map(String::as_str),
+            Some("Hello \"World\"")
+        );
         assert_eq!(meta.get("single").map(String::as_str), Some("it's ok"));
-        assert_eq!(meta.get("plain").map(String::as_str), Some("value: with: colon"));
+        assert_eq!(
+            meta.get("plain").map(String::as_str),
+            Some("value: with: colon")
+        );
         assert_eq!(body, "# Heading\nBody text.\n");
     }
 
@@ -1866,7 +1865,10 @@ mod tests {
         assert!(is_junk_host("wikipedia.org", "/wiki/2/"));
         assert!(is_junk_host("en.wikipedia.org", "/wiki/1/2"));
 
-        assert!(!is_junk_host("en.wikipedia.org", "/wiki/rust_(programming_language)"));
+        assert!(!is_junk_host(
+            "en.wikipedia.org",
+            "/wiki/rust_(programming_language)"
+        ));
         assert!(!is_junk_host("arxiv.org", "/abs/2401.00001"));
         assert!(!is_junk_host("mydocs.google.com.example.org", "/"));
     }
@@ -1905,7 +1907,10 @@ mod tests {
                 good_words.push(format!("token{i}"));
             }
         }
-        let good_md = format!("{}\n\n## Sources\n\n[1] [A](https://a.example)\n", good_words.join(" "));
+        let good_md = format!(
+            "{}\n\n## Sources\n\n[1] [A](https://a.example)\n",
+            good_words.join(" ")
+        );
         let v = evaluate_report_quality(&good_md, 4);
         assert!(v.passed, "expected pass, got {:?}", v);
         assert_eq!(v.status, "verified");
@@ -1913,7 +1918,10 @@ mod tests {
         assert_eq!(v.failed_sections, 0);
         assert!(v.confidence >= 0.65);
 
-        let fail_md = format!("{} Final synthesis failed due to timeout.", good_words.join(" "));
+        let fail_md = format!(
+            "{} Final synthesis failed due to timeout.",
+            good_words.join(" ")
+        );
         let vf = evaluate_report_quality(&fail_md, 4);
         assert!(!vf.passed);
         assert_eq!(vf.status, "failed");
@@ -2014,7 +2022,11 @@ tags = [
             "# Report\n\n## Executive Summary\n\nMedian latency was 19.9ms across runs [1].\n\n## Benchmarks\n\nMeasured latency reached 19,895 ms under load [1] [2] [3] [4]. {filler}\n\n## Sources\n\n[1] https://example.com\n"
         );
         let mismatches = check_summary_numeric_consistency(&bad_md);
-        assert_eq!(mismatches.len(), 1, "expected 1 mismatch, got {mismatches:?}");
+        assert_eq!(
+            mismatches.len(),
+            1,
+            "expected 1 mismatch, got {mismatches:?}"
+        );
         assert!(mismatches[0].contains("19.9ms"));
         assert!(mismatches[0].contains("19,895 ms"));
 
@@ -2059,9 +2071,22 @@ tags = [
         assert!(pairs.contains(&(5.2, "ghz")), "{pairs:?}");
         assert!(pairs.contains(&(40.0, "tok/s")), "{pairs:?}");
         assert!(pairs.contains(&(2.5, "x")), "{pairs:?}");
-        assert!(!pairs.iter().any(|(v, u)| *v == 100.0 && *u == "gb"), "GB/s should not match gb: {pairs:?}");
-        assert!(!pairs.iter().any(|(v, u)| *v == 2.0 && *u == "s"), "v2s should not match s: {pairs:?}");
-        assert_eq!(pairs.iter().filter(|(v, u)| *v == 19.9 && *u == "s").count(), 1, "seconds should not match s: {pairs:?}");
+        assert!(
+            !pairs.iter().any(|(v, u)| *v == 100.0 && *u == "gb"),
+            "GB/s should not match gb: {pairs:?}"
+        );
+        assert!(
+            !pairs.iter().any(|(v, u)| *v == 2.0 && *u == "s"),
+            "v2s should not match s: {pairs:?}"
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(v, u)| *v == 19.9 && *u == "s")
+                .count(),
+            1,
+            "seconds should not match s: {pairs:?}"
+        );
     }
 
     #[test]
@@ -2325,7 +2350,9 @@ Body
         for (i, p) in prompts.iter().enumerate() {
             let lower = p.to_ascii_lowercase();
             assert!(
-                lower.contains("untrusted") && lower.contains("data") && lower.contains("instruction"),
+                lower.contains("untrusted")
+                    && lower.contains("data")
+                    && lower.contains("instruction"),
                 "prompt {i} missing untrusted-data-not-instructions guidance: {p}"
             );
         }
@@ -2335,9 +2362,13 @@ Body
     fn test_escape_yaml_str_handles_control_and_unicode_linebreaks() {
         let input = "a\\b\"c\n\r\t\x00\x1b\x7f\u{0085}\u{2028}\u{2029}d";
         let out = escape_yaml_str(input);
-        assert!(out.contains("a\\\\b\\\"c"), "backslash/quote not escaped: {out:?}");
         assert!(
-            !out.chars().any(|c| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')),
+            out.contains("a\\\\b\\\"c"),
+            "backslash/quote not escaped: {out:?}"
+        );
+        assert!(
+            !out.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')),
             "control or Unicode line break remained in output: {out:?}"
         );
         assert!(out.ends_with('d'));
@@ -2347,10 +2378,16 @@ Body
     fn test_canonicalize_url_sanitizes_control_chars_and_parens() {
         let (c, h, _) = canonicalize_url("https://example.com/a)b\nc");
         assert_eq!(h, "example.com");
-        assert!(!c.contains(')') && !c.contains('\n') && !c.contains('\r'), "unsafe url: {c:?}");
+        assert!(
+            !c.contains(')') && !c.contains('\n') && !c.contains('\r'),
+            "unsafe url: {c:?}"
+        );
         let (bad, bh, _) = canonicalize_url("bad)url\nnext");
         assert_eq!(bh, "");
-        assert!(!bad.contains(')') && !bad.contains('\n') && !bad.contains('\r'), "unsafe fallback: {bad:?}");
+        assert!(
+            !bad.contains(')') && !bad.contains('\n') && !bad.contains('\r'),
+            "unsafe fallback: {bad:?}"
+        );
     }
 
     #[test]
@@ -2365,7 +2402,9 @@ Body
 
         let repair_low = SYSTEM_PROMPT_CRITIC_REPAIR.to_ascii_lowercase();
         assert!(
-            repair_low.contains("chapter") && repair_low.contains("##") && repair_low.contains("[n]"),
+            repair_low.contains("chapter")
+                && repair_low.contains("##")
+                && repair_low.contains("[n]"),
             "SYSTEM_PROMPT_CRITIC_REPAIR must cover chapter-level repair and preserve ## headings and [n] citations: {SYSTEM_PROMPT_CRITIC_REPAIR}"
         );
     }
@@ -2407,7 +2446,8 @@ confidence: 0.920\n\
         assert_eq!(missing_keys, vec!["parents", "confidence"]);
         let errs = validate_l3_frontmatter(&missing_meta).unwrap_err();
         assert!(
-            errs.iter().any(|e| e.contains("parents") && e.contains("confidence")),
+            errs.iter()
+                .any(|e| e.contains("parents") && e.contains("confidence")),
             "expected missing key error, got: {errs:?}"
         );
 
@@ -2423,11 +2463,26 @@ confidence: 0.920\n\
         let bad_errs = validate_l3_frontmatter(&bad).unwrap_err();
         assert!(bad_errs.iter().any(|e| e.contains("id")), "{bad_errs:?}");
         assert!(bad_errs.iter().any(|e| e.contains("layer")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("status")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("private")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("updated")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("confidence")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("parents")), "{bad_errs:?}");
+        assert!(
+            bad_errs.iter().any(|e| e.contains("status")),
+            "{bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.contains("private")),
+            "{bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.contains("updated")),
+            "{bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.contains("confidence")),
+            "{bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.contains("parents")),
+            "{bad_errs:?}"
+        );
 
         // Empty / missing frontmatter block -> rejected for all required keys.
         let (empty_meta, _) = parse_frontmatter("plain markdown without frontmatter\n");

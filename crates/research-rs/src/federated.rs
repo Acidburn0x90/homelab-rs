@@ -172,7 +172,10 @@ fn looks_like_arxiv_id(id: &str) -> bool {
 
 pub(crate) fn extract_arxiv_id(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
         return None;
     }
@@ -228,7 +231,10 @@ pub(crate) fn normalize_doi(raw: &str) -> Option<String> {
 
 fn extract_doi_from_url(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host == "doi.org" || host == "dx.doi.org" {
         normalize_doi(parsed.path().trim_start_matches('/'))
     } else {
@@ -240,7 +246,10 @@ fn extract_doi_from_url(raw_url: &str) -> Option<String> {
 /// so `fetch_page_excerpt` can attempt full-text LaTeXML extraction first.
 pub(crate) fn arxiv_html_url_for(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
-    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
         return None;
     }
@@ -621,10 +630,9 @@ fn decode_xml_entities(input: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -721,33 +729,210 @@ pub(crate) fn parse_arxiv_atom(xml: &str) -> Vec<SearchCandidate> {
 }
 
 const ACADEMIC_STOPWORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "of", "in", "on", "to", "for", "with", "by", "at", "from",
-    "into", "over", "under", "between", "across", "within", "during", "against", "without",
-    "through", "about", "than", "that", "this", "these", "those", "how", "what", "why", "when",
-    "where", "which", "who", "does", "do", "did", "is", "are", "was", "were", "be", "been",
-    "being", "can", "could", "will", "would", "should", "may", "might", "its", "their", "our",
-    "your", "vs", "versus", "using", "via", "survey", "evaluate", "evaluating", "evaluation",
-    "analyze", "analyzing", "analysis", "synthesize", "synthesizing", "synthesis", "investigate",
-    "investigating", "model", "modeling", "modelling", "develop", "developing", "design",
-    "designing", "compile", "compare", "comparing", "compared", "comparison", "optimize",
-    "optimizing", "optimization", "improve", "improving", "measure", "measuring", "predict",
-    "predicting", "define", "defining", "ensure", "ensuring", "enforce", "enforcing", "apply",
-    "applying", "study", "guide", "best", "practices", "modern", "diverse", "varying", "home",
-    "lab", "homelab", "local", "conditions", "implementations", "implementation", "workflows",
-    "workflow", "strategies", "strategy", "mechanisms", "mechanism", "methods", "method",
-    "framework", "frameworks", "pipeline", "pipelines", "impact", "effect", "effects", "metrics",
-    "metric", "approaches", "approach", "techniques", "technique", "automated", "authorized",
-    "lightweight", "based", "driven", "level", "assisted", "single", "multiple", "stored",
-    "operates", "mode", "hardware", "controls", "networks", "datasets", "speed", "parameter",
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "of",
+    "in",
+    "on",
+    "to",
+    "for",
+    "with",
+    "by",
+    "at",
+    "from",
+    "into",
+    "over",
+    "under",
+    "between",
+    "across",
+    "within",
+    "during",
+    "against",
+    "without",
+    "through",
+    "about",
+    "than",
+    "that",
+    "this",
+    "these",
+    "those",
+    "how",
+    "what",
+    "why",
+    "when",
+    "where",
+    "which",
+    "who",
+    "does",
+    "do",
+    "did",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "can",
+    "could",
+    "will",
+    "would",
+    "should",
+    "may",
+    "might",
+    "its",
+    "their",
+    "our",
+    "your",
+    "vs",
+    "versus",
+    "using",
+    "via",
+    "survey",
+    "evaluate",
+    "evaluating",
+    "evaluation",
+    "analyze",
+    "analyzing",
+    "analysis",
+    "synthesize",
+    "synthesizing",
+    "synthesis",
+    "investigate",
+    "investigating",
+    "model",
+    "modeling",
+    "modelling",
+    "develop",
+    "developing",
+    "design",
+    "designing",
+    "compile",
+    "compare",
+    "comparing",
+    "compared",
+    "comparison",
+    "optimize",
+    "optimizing",
+    "optimization",
+    "improve",
+    "improving",
+    "measure",
+    "measuring",
+    "predict",
+    "predicting",
+    "define",
+    "defining",
+    "ensure",
+    "ensuring",
+    "enforce",
+    "enforcing",
+    "apply",
+    "applying",
+    "study",
+    "guide",
+    "best",
+    "practices",
+    "modern",
+    "diverse",
+    "varying",
+    "home",
+    "lab",
+    "homelab",
+    "local",
+    "conditions",
+    "implementations",
+    "implementation",
+    "workflows",
+    "workflow",
+    "strategies",
+    "strategy",
+    "mechanisms",
+    "mechanism",
+    "methods",
+    "method",
+    "framework",
+    "frameworks",
+    "pipeline",
+    "pipelines",
+    "impact",
+    "effect",
+    "effects",
+    "metrics",
+    "metric",
+    "approaches",
+    "approach",
+    "techniques",
+    "technique",
+    "automated",
+    "authorized",
+    "lightweight",
+    "based",
+    "driven",
+    "level",
+    "assisted",
+    "single",
+    "multiple",
+    "stored",
+    "operates",
+    "mode",
+    "hardware",
+    "controls",
+    "networks",
+    "datasets",
+    "speed",
+    "parameter",
 ];
 
 const ACADEMIC_TECH_TERMS: &[&str] = &[
-    "rust", "linux", "tokio", "glommio", "monoio", "kernel", "async", "queueing", "queuing",
-    "stochastic", "verification", "formal", "amplification", "write", "throughput", "latency",
-    "isolation", "inference", "sparse", "scheduling", "cache", "coherence", "coherency",
-    "quantization", "speculative", "decoding", "tunnel", "wireguard", "tailscale", "compiler",
-    "telemetry", "embedded", "thermal", "simulation", "memory", "stripe", "storage", "mesh",
-    "security", "vulnerability", "protocol", "benchmark", "benchmarks", "scheduler", "runtime",
+    "rust",
+    "linux",
+    "tokio",
+    "glommio",
+    "monoio",
+    "kernel",
+    "async",
+    "queueing",
+    "queuing",
+    "stochastic",
+    "verification",
+    "formal",
+    "amplification",
+    "write",
+    "throughput",
+    "latency",
+    "isolation",
+    "inference",
+    "sparse",
+    "scheduling",
+    "cache",
+    "coherence",
+    "coherency",
+    "quantization",
+    "speculative",
+    "decoding",
+    "tunnel",
+    "wireguard",
+    "tailscale",
+    "compiler",
+    "telemetry",
+    "embedded",
+    "thermal",
+    "simulation",
+    "memory",
+    "stripe",
+    "storage",
+    "mesh",
+    "security",
+    "vulnerability",
+    "protocol",
+    "benchmark",
+    "benchmarks",
+    "scheduler",
+    "runtime",
 ];
 
 fn normalize_academic_token(raw: &str) -> Option<String> {
@@ -756,9 +941,8 @@ fn normalize_academic_token(raw: &str) -> Option<String> {
         .or_else(|| raw.strip_suffix("\u{2019}s"))
         .or_else(|| raw.strip_suffix("'S"))
         .unwrap_or(raw);
-    let cleaned = stripped_poss.trim_matches(|c: char| {
-        !c.is_ascii_alphanumeric() && c != '-' && c != '_'
-    });
+    let cleaned =
+        stripped_poss.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if cleaned.len() < 2 || cleaned.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -786,13 +970,36 @@ fn normalize_academic_token(raw: &str) -> Option<String> {
         }
         if matches!(
             left_low.as_str(),
-            "high" | "low" | "real" | "cross" | "multi" | "long" | "short" | "full" | "fine"
-                | "non" | "self" | "zero" | "single" | "dual" | "auto"
+            "high"
+                | "low"
+                | "real"
+                | "cross"
+                | "multi"
+                | "long"
+                | "short"
+                | "full"
+                | "fine"
+                | "non"
+                | "self"
+                | "zero"
+                | "single"
+                | "dual"
+                | "auto"
         ) {
             if matches!(
                 right_low.as_str(),
-                "time" | "domain" | "noise" | "mode" | "end" | "step" | "hop" | "shot" | "rate"
-                    | "side" | "wide" | "scale"
+                "time"
+                    | "domain"
+                    | "noise"
+                    | "mode"
+                    | "end"
+                    | "step"
+                    | "hop"
+                    | "shot"
+                    | "rate"
+                    | "side"
+                    | "wide"
+                    | "scale"
             ) {
                 return None;
             }
@@ -889,11 +1096,13 @@ pub(crate) fn distill_academic_facets(query: &str, max_terms_per_facet: usize) -
         return if fb.is_empty() { Vec::new() } else { vec![fb] };
     }
     if tokens.len() <= max_terms_per_facet {
-        return vec![tokens
-            .into_iter()
-            .map(|(_, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ")];
+        return vec![
+            tokens
+                .into_iter()
+                .map(|(_, _, t)| t)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ];
     }
     let second_entity_pos = tokens
         .iter()
@@ -976,7 +1185,11 @@ pub(crate) async fn openalex_search(
     cfg: &FederatedConfig,
     query: &str,
 ) -> Vec<SearchCandidate> {
-    let max_terms = if query.split_whitespace().count() > 4 { 3 } else { 4 };
+    let max_terms = if query.split_whitespace().count() > 4 {
+        3
+    } else {
+        4
+    };
     let distilled = concise_academic_query(query, max_terms);
     if distilled.is_empty() {
         return Vec::new();
@@ -1191,8 +1404,7 @@ pub(crate) async fn crossref_search(
             .get("URL")
             .and_then(Value::as_str)
             .or(fallback_doi_url.as_deref());
-        let Some(canonical_url) =
-            raw_url.and_then(|u| normalize_candidate_url(u, doi.as_deref()))
+        let Some(canonical_url) = raw_url.and_then(|u| normalize_candidate_url(u, doi.as_deref()))
         else {
             continue;
         };
@@ -1206,9 +1418,7 @@ pub(crate) async fn crossref_search(
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| canonical_url.clone());
 
-        let citation_count = item
-            .get("is-referenced-by-count")
-            .and_then(Value::as_u64);
+        let citation_count = item.get("is-referenced-by-count").and_then(Value::as_u64);
         let publication_year = item
             .pointer("/published/date-parts/0/0")
             .or_else(|| item.pointer("/issued/date-parts/0/0"))
@@ -1253,10 +1463,37 @@ pub(crate) async fn crossref_search(
 
 pub(crate) fn concise_hn_query(topic: &str, fallback_query: &str) -> String {
     const HN_STOPWORDS: &[&str] = &[
-        "the", "and", "for", "with", "how", "what", "why", "does", "into", "from", "over",
-        "that", "this", "using", "based", "compare", "vs", "versus", "analysis", "guide",
-        "best", "practices", "benchmarks", "benchmark", "overhead", "tradeoff", "tradeoffs",
-        "implementation", "details", "metrics", "reduction",
+        "the",
+        "and",
+        "for",
+        "with",
+        "how",
+        "what",
+        "why",
+        "does",
+        "into",
+        "from",
+        "over",
+        "that",
+        "this",
+        "using",
+        "based",
+        "compare",
+        "vs",
+        "versus",
+        "analysis",
+        "guide",
+        "best",
+        "practices",
+        "benchmarks",
+        "benchmark",
+        "overhead",
+        "tradeoff",
+        "tradeoffs",
+        "implementation",
+        "details",
+        "metrics",
+        "reduction",
     ];
     let base = if !topic.trim().is_empty() {
         topic.trim()
@@ -1271,9 +1508,7 @@ pub(crate) fn concise_hn_query(topic: &str, fallback_query: &str) -> String {
         .iter()
         .copied()
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
-        .filter(|w| {
-            w.len() >= 2 && !HN_STOPWORDS.contains(&w.to_ascii_lowercase().as_str())
-        })
+        .filter(|w| w.len() >= 2 && !HN_STOPWORDS.contains(&w.to_ascii_lowercase().as_str()))
         .take(4)
         .collect();
     if filtered.is_empty() {
@@ -1606,6 +1841,7 @@ fn classify_doc_mirror_host(host: &str) -> Option<(DocMirrorHostKind, &str)> {
         && let Some(p) = rest
             .strip_suffix(".org")
             .or_else(|| rest.strip_suffix(".io"))
+            .or_else(|| rest.strip_suffix(".dev"))
     {
         (DocMirrorHostKind::CustomDocs, p)
     } else {
@@ -1718,7 +1954,7 @@ fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
 
     let mut keys = Vec::with_capacity(2);
     keys.push(format!("proj:{project}/{}", segs.join("/")));
-    // Custom domains (docs.<project>.org/.io) emit ONLY strict project-scoped keys so unrelated
+    // Custom domains (docs.<project>.org/.io/.dev) emit ONLY strict project-scoped keys so unrelated
     // sites sharing a path leaf/prefix never collide.
     if kind != DocMirrorHostKind::CustomDocs {
         if segs.len() >= 2 {
@@ -1793,7 +2029,11 @@ struct MergedEntry {
 pub(crate) fn dedup_and_merge_candidates(
     batches: Vec<(usize, Vec<SearchCandidate>)>,
     global_seen: &HashSet<String>,
-) -> (Vec<(usize, SearchCandidate)>, usize, BTreeMap<String, usize>) {
+) -> (
+    Vec<(usize, SearchCandidate)>,
+    usize,
+    BTreeMap<String, usize>,
+) {
     let mut entries: Vec<MergedEntry> = Vec::new();
     let mut url_to_idx: HashMap<String, usize> = HashMap::new();
     let mut arxiv_to_idx: HashMap<String, usize> = HashMap::new();
@@ -1931,14 +2171,14 @@ pub(crate) fn dedup_and_merge_candidates(
         }
     }
 
-    let merged = entries
-        .into_iter()
-        .map(|e| (e.rank, e.cand))
-        .collect();
+    let merged = entries.into_iter().map(|e| (e.rank, e.cand)).collect();
     (merged, raw_count, provider_counts)
 }
 
-pub(crate) fn record_global_seen(global_seen: &mut HashSet<String>, cand: &SearchCandidate) -> bool {
+pub(crate) fn record_global_seen(
+    global_seen: &mut HashSet<String>,
+    cand: &SearchCandidate,
+) -> bool {
     let (url_key, arxiv_key, doi_key, doc_mirror_keys) = candidate_identity_keys(cand);
     let inserted = global_seen.insert(cand.canonical_url.clone());
     global_seen.insert(url_key);
@@ -2007,16 +2247,13 @@ mod tests {
             "http://127.0.0.1:8081"
         ));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "research_rs_fed_key_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("research_rs_fed_key_test_{}", std::process::id()));
         let key_dir = tmp.join(".config").join("keys");
         fs::create_dir_all(&key_dir).unwrap();
         fs::write(key_dir.join("brave_search_api_key"), "  file-brave-key\n").unwrap();
 
-        let from_file =
-            FederatedConfig::from_sources(&tmp, |_| None, "http://198.51.100.10:8081");
+        let from_file = FederatedConfig::from_sources(&tmp, |_| None, "http://198.51.100.10:8081");
         assert!(from_file.enabled);
         assert_eq!(from_file.brave_api_key.as_deref(), Some("file-brave-key"));
 
@@ -2067,7 +2304,10 @@ mod tests {
             "inference": [4]
         });
         let text = decode_openalex_inverted_index(&idx, 200);
-        assert_eq!(text, "Speculative decoding accelerates LLM inference decoding");
+        assert_eq!(
+            text,
+            "Speculative decoding accelerates LLM inference decoding"
+        );
     }
 
     #[test]
@@ -2119,8 +2359,7 @@ mod tests {
             }]
         })
         .to_string();
-        let (oa_url, _, oa_h) =
-            spawn_mock_http("200 OK", "application/json", openalex_body).await;
+        let (oa_url, _, oa_h) = spawn_mock_http("200 OK", "application/json", openalex_body).await;
 
         let crossref_body = json!({
             "message": {
@@ -2135,8 +2374,7 @@ mod tests {
             }
         })
         .to_string();
-        let (cr_url, _, cr_h) =
-            spawn_mock_http("200 OK", "application/json", crossref_body).await;
+        let (cr_url, _, cr_h) = spawn_mock_http("200 OK", "application/json", crossref_body).await;
 
         let hn_body = json!({
             "hits": [
@@ -2415,7 +2653,10 @@ mod tests {
             2,
         );
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].canonical_url, "https://github.com/sched-ext/scx");
+        assert_eq!(
+            filtered[0].canonical_url,
+            "https://github.com/sched-ext/scx"
+        );
     }
 
     #[test]
@@ -2617,7 +2858,11 @@ mod tests {
             )],
             &HashSet::new(),
         );
-        assert_eq!(roots.len(), 3, "proj-a and proj-b roots must stay distinct while OpenZFS root mirrors merge");
+        assert_eq!(
+            roots.len(),
+            3,
+            "proj-a and proj-b roots must stay distinct while OpenZFS root mirrors merge"
+        );
     }
 
     #[test]
@@ -2636,8 +2881,9 @@ mod tests {
 
         let pydantic_custom =
             extract_doc_mirror_keys("https://docs.pydantic.io/latest/concepts/models/");
-        let pydantic_rtd =
-            extract_doc_mirror_keys("https://pydantic.readthedocs.io/en/stable/concepts/models.html");
+        let pydantic_rtd = extract_doc_mirror_keys(
+            "https://pydantic.readthedocs.io/en/stable/concepts/models.html",
+        );
         let pydantic_gh =
             extract_doc_mirror_keys("https://pydantic.github.io/docs/concepts/models/index.html");
         assert_eq!(pydantic_custom, vec!["proj:pydantic/concepts/models"]);
@@ -2736,8 +2982,9 @@ mod tests {
                     ..Default::default()
                 },
                 SearchCandidate {
-                    canonical_url: "https://alice.github.io/storage-docs/internals/arc-eviction.html"
-                        .to_string(),
+                    canonical_url:
+                        "https://alice.github.io/storage-docs/internals/arc-eviction.html"
+                            .to_string(),
                     title: "Alice Storage Docs".to_string(),
                     snippet: "Unrelated github.io doc.".to_string(),
                     provider: Some("searxng".to_string()),
@@ -2761,7 +3008,8 @@ mod tests {
         assert!(
             merged
                 .iter()
-                .any(|(_, c)| c.canonical_url == "https://docs.pytest.org/en/8.0.x/how-to/fixtures.html"),
+                .any(|(_, c)| c.canonical_url
+                    == "https://docs.pytest.org/en/8.0.x/how-to/fixtures.html"),
             "should prefer custom docs.pytest.org over pytest.readthedocs.io"
         );
         assert!(
@@ -2781,15 +3029,17 @@ mod tests {
                 0,
                 vec![
                     SearchCandidate {
-                        canonical_url: "https://pytest.readthedocs.io/en/stable/how-to/fixtures.html"
-                            .to_string(),
+                        canonical_url:
+                            "https://pytest.readthedocs.io/en/stable/how-to/fixtures.html"
+                                .to_string(),
                         title: "Dup pytest RTD".to_string(),
                         snippet: "dup".to_string(),
                         ..Default::default()
                     },
                     SearchCandidate {
-                        canonical_url: "https://pydantic.github.io/pydantic-docs/concepts/models.html"
-                            .to_string(),
+                        canonical_url:
+                            "https://pydantic.github.io/pydantic-docs/concepts/models.html"
+                                .to_string(),
                         title: "Dup pydantic GH".to_string(),
                         snippet: "dup".to_string(),
                         ..Default::default()
@@ -2812,6 +3062,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_custom_domain_dev_mirror_dedup_strict_project_matching() {
+        // docs.<project>.dev emits ONLY strict project-scoped keys and matches RTD/GitHub Pages.
+        let pydantic_dev =
+            extract_doc_mirror_keys("https://docs.pydantic.dev/latest/concepts/models/");
+        let pydantic_rtd = extract_doc_mirror_keys(
+            "https://pydantic.readthedocs.io/en/stable/concepts/models.html",
+        );
+        let pydantic_gh =
+            extract_doc_mirror_keys("https://pydantic.github.io/docs/concepts/models/index.html");
+        assert_eq!(pydantic_dev, vec!["proj:pydantic/concepts/models"]);
+        assert!(pydantic_rtd.contains(&"proj:pydantic/concepts/models".to_string()));
+        assert!(pydantic_gh.contains(&"proj:pydantic/concepts/models".to_string()));
+
+        let litestar_dev =
+            extract_doc_mirror_keys("https://docs.litestar.dev/en/2.0/usage/routing.html");
+        assert_eq!(litestar_dev, vec!["proj:litestar/usage/routing"]);
+
+        // Strict single-label project matching: reject multi-label & empty labels, isolate projects.
+        assert!(
+            extract_doc_mirror_keys("https://docs.foo.bar.dev/latest/concepts/models/").is_empty(),
+            "multi-label docs.foo.bar.dev must be rejected"
+        );
+        assert!(
+            extract_doc_mirror_keys("https://docs..dev/latest/concepts/models/").is_empty(),
+            "empty project label must be rejected"
+        );
+        let other_dev =
+            extract_doc_mirror_keys("https://docs.otherproj.dev/latest/concepts/models/");
+        assert_eq!(other_dev, vec!["proj:otherproj/concepts/models"]);
+        assert!(
+            other_dev.iter().all(|k| !pydantic_rtd.contains(k)),
+            "docs.otherproj.dev must never collide with pydantic.readthedocs.io"
+        );
+
+        // End-to-end dedup collapses docs.<project>.dev + RTD + GitHub Pages and prefers .dev.
+        let global_seen = HashSet::new();
+        let batches = vec![(
+            0,
+            vec![
+                SearchCandidate {
+                    canonical_url: "https://pydantic.readthedocs.io/en/stable/concepts/models.html"
+                        .to_string(),
+                    title: "Models — Pydantic RTD".to_string(),
+                    snippet: "RTD models.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.pydantic.dev/latest/concepts/models/".to_string(),
+                    title: "Models — Pydantic Documentation".to_string(),
+                    snippet: "Authoritative Pydantic docs on .dev.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://pydantic.github.io/docs/concepts/models/index.html"
+                        .to_string(),
+                    title: "Models — Pydantic GH".to_string(),
+                    snippet: "GH mirror.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.otherproj.dev/latest/concepts/models/".to_string(),
+                    title: "OtherProj Models".to_string(),
+                    snippet: "Distinct project on .dev.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ],
+        )];
+        let (merged, raw_count, _) = dedup_and_merge_candidates(batches, &global_seen);
+        assert_eq!(raw_count, 4);
+        assert_eq!(
+            merged.len(),
+            2,
+            "pydantic mirrors collapse to 1 while otherproj stays distinct"
+        );
+        assert!(
+            merged.iter().any(
+                |(_, c)| c.canonical_url == "https://docs.pydantic.dev/latest/concepts/models/"
+            ),
+            "custom docs.pydantic.dev must win canonical tie-break over RTD/GitHub Pages"
+        );
+    }
+
     #[tokio::test]
     async fn test_arxiv_html_upgrade_and_fallback_chain() {
         assert_eq!(
@@ -2826,8 +3163,14 @@ mod tests {
             arxiv_html_url_for("https://arxiv.org/abs/cs/0112017v1").as_deref(),
             Some("https://arxiv.org/html/cs/0112017")
         );
-        assert_eq!(arxiv_html_url_for("https://arxiv.org/html/2609.26550"), None);
-        assert_eq!(arxiv_html_url_for("https://example.com/abs/2609.26550"), None);
+        assert_eq!(
+            arxiv_html_url_for("https://arxiv.org/html/2609.26550"),
+            None
+        );
+        assert_eq!(
+            arxiv_html_url_for("https://example.com/abs/2609.26550"),
+            None
+        );
 
         // Disallowed loopback target to confirm SSRF protection still blocks redirects from /html/.
         let secret_hits = Arc::new(AtomicUsize::new(0));
@@ -2987,12 +3330,15 @@ mod tests {
 </entry>
 </feed>"#
             .to_string();
-        let (ax_url, _, ax_h) =
-            spawn_mock_http("200 OK", "application/atom+xml", arxiv_body).await;
+        let (ax_url, _, ax_h) = spawn_mock_http("200 OK", "application/atom+xml", arxiv_body).await;
 
         // Crossref deliberately fails with 500 to test graceful fallback.
-        let (cr_url, _, cr_h) =
-            spawn_mock_http("500 Internal Server Error", "text/plain", "boom".to_string()).await;
+        let (cr_url, _, cr_h) = spawn_mock_http(
+            "500 Internal Server Error",
+            "text/plain",
+            "boom".to_string(),
+        )
+        .await;
 
         let hn_body = json!({
             "hits": [{
@@ -3043,7 +3389,10 @@ mod tests {
         assert_eq!(stats.raw_candidates, 4);
         assert_eq!(stats.unique_candidates, 3);
         assert_eq!(selected.len(), 3);
-        assert_eq!(selected[0].canonical_url, "https://arxiv.org/abs/2211.17192");
+        assert_eq!(
+            selected[0].canonical_url,
+            "https://arxiv.org/abs/2211.17192"
+        );
         assert_eq!(selected[0].corroboration_count, 2);
 
         sx_h.abort();
@@ -3252,10 +3601,22 @@ mod tests {
     #[tokio::test]
     async fn test_domain_aware_federated_routing_skips_academic_on_local_ops_queries() {
         for (topic, domain) in [
-            ("Dell PowerEdge R740 iDRAC fan speed ipmitool", "systems-and-hardware"),
-            ("Arch Linux Hyprland screen sharing portal fix", "systems-and-hardware"),
-            ("OpenZFS zpool scrub tuning troubleshooting", "systems-and-hardware"),
-            ("nftables wireguard masquerade firewall config", "networking-and-protocols"),
+            (
+                "Dell PowerEdge R740 iDRAC fan speed ipmitool",
+                "systems-and-hardware",
+            ),
+            (
+                "Arch Linux Hyprland screen sharing portal fix",
+                "systems-and-hardware",
+            ),
+            (
+                "OpenZFS zpool scrub tuning troubleshooting",
+                "systems-and-hardware",
+            ),
+            (
+                "nftables wireguard masquerade firewall config",
+                "networking-and-protocols",
+            ),
         ] {
             let r = route_federated_providers(topic, domain, true);
             assert!(!r.arxiv, "expected arxiv skipped for {topic}");
@@ -3267,7 +3628,10 @@ mod tests {
 
         for (topic, domain) in [
             ("speculative decoding LLM", "ai-and-ml"),
-            ("OpenZFS ARC eviction heuristics benchmark paper", "systems-and-hardware"),
+            (
+                "OpenZFS ARC eviction heuristics benchmark paper",
+                "systems-and-hardware",
+            ),
             ("agentic eval harness pass@k", "agentic-engineering"),
         ] {
             let r = route_federated_providers(topic, domain, false);
@@ -3288,8 +3652,12 @@ mod tests {
         })
         .to_string();
         let (sx_url, sx_hits, sx_h) = spawn_mock_http("200 OK", "application/json", sx_body).await;
-        let (oa_url, oa_hits, oa_h) =
-            spawn_mock_http("200 OK", "application/json", r#"{"results":[]}"#.to_string()).await;
+        let (oa_url, oa_hits, oa_h) = spawn_mock_http(
+            "200 OK",
+            "application/json",
+            r#"{"results":[]}"#.to_string(),
+        )
+        .await;
         let (ax_url, ax_hits, ax_h) = spawn_mock_http(
             "200 OK",
             "application/atom+xml",
@@ -3346,9 +3714,17 @@ mod tests {
         )
         .await;
 
-        assert_eq!(oa_hits.load(Ordering::SeqCst), 0, "openalex should be skipped");
+        assert_eq!(
+            oa_hits.load(Ordering::SeqCst),
+            0,
+            "openalex should be skipped"
+        );
         assert_eq!(ax_hits.load(Ordering::SeqCst), 0, "arxiv should be skipped");
-        assert_eq!(cr_hits.load(Ordering::SeqCst), 0, "crossref should be skipped");
+        assert_eq!(
+            cr_hits.load(Ordering::SeqCst),
+            0,
+            "crossref should be skipped"
+        );
         assert!(sx_hits.load(Ordering::SeqCst) >= 1, "searxng should run");
         assert!(hn_hits.load(Ordering::SeqCst) >= 1, "hn_algolia should run");
         assert!(stats.raw_candidates >= 2);
@@ -3362,7 +3738,8 @@ mod tests {
     }
 
     #[test]
-    fn test_trim_latexml_boilerplate_prefers_ltx_title_inside_article_stripping_geometry_warnings() {
+    fn test_trim_latexml_boilerplate_prefers_ltx_title_inside_article_stripping_geometry_warnings()
+    {
         let html = concat!(
             "<html><body>",
             "<div class=\"desktop_header\">Skip to main content License: CC BY 4.0</div>",
@@ -3428,9 +3805,18 @@ mod tests {
             ),
         ] {
             let r = route_federated_providers(topic, domain, false);
-            assert!(r.openalex, "expected openalex enabled for academic/systems query: {topic}");
-            assert!(r.arxiv, "expected arxiv enabled for academic/systems query: {topic}");
-            assert!(r.crossref, "expected crossref enabled for academic/systems query: {topic}");
+            assert!(
+                r.openalex,
+                "expected openalex enabled for academic/systems query: {topic}"
+            );
+            assert!(
+                r.arxiv,
+                "expected arxiv enabled for academic/systems query: {topic}"
+            );
+            assert!(
+                r.crossref,
+                "expected crossref enabled for academic/systems query: {topic}"
+            );
             assert!(r.hn_algolia);
         }
 
@@ -3438,14 +3824,26 @@ mod tests {
         for (topic, domain) in [
             ("iDRAC fan speed error", "systems-and-hardware"),
             ("pacman config fix", "systems-and-hardware"),
-            ("Tailscale subnet router config error fix", "networking-and-protocols"),
-            ("WireGuard firewall not working troubleshoot", "networking-and-protocols"),
+            (
+                "Tailscale subnet router config error fix",
+                "networking-and-protocols",
+            ),
+            (
+                "WireGuard firewall not working troubleshoot",
+                "networking-and-protocols",
+            ),
             ("OpenZFS zpool import error fix", "systems-and-hardware"),
         ] {
             let r = route_federated_providers(topic, domain, false);
-            assert!(!r.openalex, "expected openalex skipped for local ops: {topic}");
+            assert!(
+                !r.openalex,
+                "expected openalex skipped for local ops: {topic}"
+            );
             assert!(!r.arxiv, "expected arxiv skipped for local ops: {topic}");
-            assert!(!r.crossref, "expected crossref skipped for local ops: {topic}");
+            assert!(
+                !r.crossref,
+                "expected crossref skipped for local ops: {topic}"
+            );
             assert!(r.hn_algolia);
         }
     }
@@ -3479,9 +3877,18 @@ mod tests {
         );
 
         // Short queries stay compact and preserve core terms.
-        assert_eq!(concise_academic_query("speculative decoding LLM", 4), "speculative decoding LLM");
-        assert_eq!(build_arxiv_search_query("speculative decoding LLM"), "all:speculative decoding LLM");
-        assert_eq!(concise_academic_query("PagedAttention", 5), "PagedAttention");
+        assert_eq!(
+            concise_academic_query("speculative decoding LLM", 4),
+            "speculative decoding LLM"
+        );
+        assert_eq!(
+            build_arxiv_search_query("speculative decoding LLM"),
+            "all:speculative decoding LLM"
+        );
+        assert_eq!(
+            concise_academic_query("PagedAttention", 5),
+            "PagedAttention"
+        );
 
         // All-stopword fallback and empty input never panic.
         assert_eq!(concise_academic_query("", 3), "");
@@ -3571,7 +3978,11 @@ mod tests {
             started.elapsed() < Duration::from_millis(550),
             "timeout guard should prevent hanging on stalled Crossref"
         );
-        assert_eq!(selected.len(), 1, "healthy SearXNG result must survive partial failures");
+        assert_eq!(
+            selected.len(),
+            1,
+            "healthy SearXNG result must survive partial failures"
+        );
         assert_eq!(
             selected[0].canonical_url,
             "https://kernel.org/doc/html/latest/io_uring.html"
@@ -3579,8 +3990,12 @@ mod tests {
         assert_eq!(stats.selected_candidates, 1);
 
         // All providers returning empty/error cleanly returns empty vec.
-        let (empty_sx, _, esx_h) =
-            spawn_mock_http("200 OK", "application/json", r#"{"results":[]}"#.to_string()).await;
+        let (empty_sx, _, esx_h) = spawn_mock_http(
+            "200 OK",
+            "application/json",
+            r#"{"results":[]}"#.to_string(),
+        )
+        .await;
         let mut seen2 = HashSet::new();
         let (empty_sel, empty_stats) = concurrent_search_and_dedup_with_federated(
             &client,

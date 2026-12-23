@@ -224,7 +224,8 @@ fn match_prefixed_token(
             while j < bytes.len() && allowed(bytes[j]) {
                 j += 1;
             }
-            if j - (i + plen) >= min_len && (!require_right_boundary || is_word_boundary_right(bytes, j))
+            if j - (i + plen) >= min_len
+                && (!require_right_boundary || is_word_boundary_right(bytes, j))
             {
                 return true;
             }
@@ -246,7 +247,9 @@ fn has_private_key_header(text: &str) -> bool {
         let start = pos + rel + needle.len();
         let rest = &text[start..];
         if let Some(tpos) = rest.find(tail)
-            && rest[..tpos].bytes().all(|b| b.is_ascii_uppercase() || b == b' ')
+            && rest[..tpos]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b' ')
         {
             return true;
         }
@@ -346,9 +349,12 @@ fn resolve_wikilink(root: &Path, target: &str) -> bool {
     }
     let tp = Path::new(clean);
     if tp.is_absolute()
-        || tp
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || tp.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return false;
     }
@@ -641,11 +647,7 @@ fn session_digest(root: &Path, workspace_dir: &str) -> String {
     let pending_inbox = fs::read_dir(&inbox_dir)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| !n.starts_with('.'))
-                })
+                .filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.')))
                 .count()
         })
         .unwrap_or(0);
@@ -751,7 +753,9 @@ fn seed_project_dossiers(root: &Path) -> usize {
         if !idx.is_file() {
             let _ = fs::create_dir_all(&dossier_dir);
             let esc_slug = json_escape(&slug);
-            let esc_sum = json_escape(&format!("Academic engineering dossier linked to ~/Documents/projects/{slug}."));
+            let esc_sum = json_escape(&format!(
+                "Academic engineering dossier linked to ~/Documents/projects/{slug}."
+            ));
             let content = format!(
                 "---\nid: proj-{slug}\ntitle: {esc_slug}\nlayer: L1\ndomain: projects\nsummary: {esc_sum}\nstatus: draft\nprivate: false\nupdated: {today}\nparents: [\"[[30-projects/_index|Projects]]\"]\ncites: []\nsupports: []\ncontradicts: []\napplies_to: []\nconfidence: 0.85\n---\n# {slug} (L1 Project Dossier)\n\n- **Git Repo:** `~/Documents/projects/{slug}`\n- Run `/spec` to populate `01-literature-review.md`, `02-hypothesis-and-spec.md`, and `rubric-questions.json`.\n"
             );
@@ -825,10 +829,7 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let title = meta
-            .get("title")
-            .cloned()
-            .unwrap_or_else(|| stem.clone());
+        let title = meta.get("title").cloned().unwrap_or_else(|| stem.clone());
         let layer = meta.get("layer").cloned().unwrap_or_default();
         let domain = meta.get("domain").cloned().unwrap_or_default();
         let updated = meta.get("updated").cloned().unwrap_or_default();
@@ -841,7 +842,9 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
         if let Some(no_ext) = rel_path.strip_suffix(".md") {
             by_key.insert(no_ext.to_ascii_lowercase(), rel_path.clone());
         }
-        by_key.entry(stem.clone()).or_insert_with(|| rel_path.clone());
+        by_key
+            .entry(stem.clone())
+            .or_insert_with(|| rel_path.clone());
         docs.push(SearchDoc {
             rel_path,
             stem,
@@ -882,8 +885,10 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
     }
 
     // Undirected wikilink graph for 3-iteration Personalized PageRank (alpha = 0.50)
-    let mut neighbors: HashMap<String, HashSet<String>> =
-        docs.iter().map(|d| (d.rel_path.clone(), HashSet::new())).collect();
+    let mut neighbors: HashMap<String, HashSet<String>> = docs
+        .iter()
+        .map(|d| (d.rel_path.clone(), HashSet::new()))
+        .collect();
     for doc in &docs {
         for target in &doc.links {
             let tail = target.rsplit('/').next().unwrap_or(target);
@@ -940,7 +945,9 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
                 && let Some(idx) = d.plain.find(tokens[0])
             {
                 let start = d.plain.floor_char_boundary(idx.saturating_sub(60));
-                let end = d.plain.floor_char_boundary((start + 180).min(d.plain.len()));
+                let end = d
+                    .plain
+                    .floor_char_boundary((start + 180).min(d.plain.len()));
                 snip = d.plain[start..end].to_string();
             }
             let snippet: String = snip.chars().take(180).collect();
@@ -989,7 +996,10 @@ fn json_str_array(items: &[String]) -> String {
     if items.is_empty() {
         return "[]".to_string();
     }
-    let inner: Vec<String> = items.iter().map(|s| format!("    {}", json_escape(s))).collect();
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| format!("    {}", json_escape(s)))
+        .collect();
     format!("[\n{}\n  ]", inner.join(",\n"))
 }
 
@@ -1245,7 +1255,9 @@ mod tests {
         assert!(has_secret_pattern("-----BEGIN RSA PRIVATE KEY-----"));
         assert!(has_secret_pattern("PASSWORD = 'supersecretpassword123'"));
         assert!(!has_secret_pattern("password = short"));
-        assert!(!has_secret_pattern("Regular note discussing risk-management."));
+        assert!(!has_secret_pattern(
+            "Regular note discussing risk-management."
+        ));
     }
 
     #[test]
@@ -1260,7 +1272,11 @@ mod tests {
         };
         fs::write(
             tmp.join("seed.md"),
-            make_doc("s", "HippoRAG Paper", "Uses Personalized PageRank [[neighbor|N]]."),
+            make_doc(
+                "s",
+                "HippoRAG Paper",
+                "Uses Personalized PageRank [[neighbor|N]].",
+            ),
         )
         .unwrap();
         fs::write(
@@ -1323,7 +1339,10 @@ mod tests {
         std::os::unix::fs::symlink(&secret, vault.join("escape.md")).unwrap();
         let resolved = resolve_wikilink(&vault, "escape");
         let _ = fs::remove_dir_all(&base);
-        assert!(!resolved, "wikilink symlink escaping vault root must be rejected");
+        assert!(
+            !resolved,
+            "wikilink symlink escaping vault root must be rejected"
+        );
     }
 
     #[test]
@@ -1355,7 +1374,11 @@ confidence: 0.95\n\
         assert_eq!(validate_l3_frontmatter(&valid_meta), Ok(()));
         fs::write(tmp.join("valid.md"), valid_l3).unwrap();
         let clean_report = lint_vault(&tmp, false, false);
-        assert!(clean_report.errors.is_empty(), "valid L3 note failed lint: {:?}", clean_report.errors);
+        assert!(
+            clean_report.errors.is_empty(),
+            "valid L3 note failed lint: {:?}",
+            clean_report.errors
+        );
 
         // Removing any key from REQUIRED_ATLAS_FRONTMATTER_KEYS must fail BOTH validator and lint_vault.
         for key in REQUIRED_ATLAS_FRONTMATTER_KEYS {
@@ -1374,7 +1397,9 @@ confidence: 0.95\n\
             fs::write(tmp.join("valid.md"), &mutated).unwrap();
             let rep = lint_vault(&tmp, false, false);
             assert!(
-                rep.errors.iter().any(|e| e.contains("missing frontmatter keys") && e.contains(key)),
+                rep.errors
+                    .iter()
+                    .any(|e| e.contains("missing frontmatter keys") && e.contains(key)),
                 "lint_vault must reject L3 note missing key '{key}', got: {:?}",
                 rep.errors
             );
@@ -1496,12 +1521,18 @@ confidence: 0.9\n\
             strict_l3_report.errors
         );
         assert!(
-            !strict_l3_report.errors.iter().any(|e| e.contains("valid_l3.md")),
+            !strict_l3_report
+                .errors
+                .iter()
+                .any(|e| e.contains("valid_l3.md")),
             "valid_l3.md must pass --strict-l3: {:?}",
             strict_l3_report.errors
         );
         assert!(
-            !strict_l3_report.errors.iter().any(|e| e.contains("valid_l2.md")),
+            !strict_l3_report
+                .errors
+                .iter()
+                .any(|e| e.contains("valid_l2.md")),
             "L2 notes must not be flagged by --strict-l3: {:?}",
             strict_l3_report.errors
         );
@@ -1522,12 +1553,9 @@ confidence: 0.9\n\
         );
 
         // CLI parser supports --strict-l3 independently of --strict.
-        let parsed = parse_lint_args(&[
-            "--strict-l3".to_string(),
-            tmp.display().to_string(),
-        ])
-        .unwrap()
-        .unwrap();
+        let parsed = parse_lint_args(&["--strict-l3".to_string(), tmp.display().to_string()])
+            .unwrap()
+            .unwrap();
         assert!(parsed.strict_l3);
         assert!(!parsed.strict);
         assert_eq!(parsed.vault, tmp);

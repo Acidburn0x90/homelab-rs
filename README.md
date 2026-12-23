@@ -1,8 +1,9 @@
 # `homelab-rs` — Compact Rust Toolkit for Federated Academic Research, Atlas Linting & Local LLM Routing
 
+[![CI](https://github.com/Acidburn0x90/homelab-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Acidburn0x90/homelab-rs/actions/workflows/ci.yml)
 [![GitDiagram](https://img.shields.io/badge/Architecture-GitDiagram-blue)](https://gitdiagram.com/Acidburn0x90/homelab-rs)
 
-Single Cargo workspace (`opt-level = "s"`, LTO, `panic = "abort"`) replacing CPU-, RAM-, and latency-sensitive Python daemons and CLIs with tiny native binaries while keeping external orchestration clean and composable.
+Single Cargo workspace (`opt-level = "z"`, LTO, `panic = "abort"`) replacing CPU-, RAM-, and latency-sensitive Python daemons and CLIs with tiny native binaries while keeping external orchestration clean and composable.
 
 ## Architecture
 

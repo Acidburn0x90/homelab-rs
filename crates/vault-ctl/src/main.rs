@@ -170,11 +170,8 @@ fn find_tools(entries: &[ToolEntry], query: &str, limit: usize) -> Vec<ScoredToo
             let tf_sum = sum_t.iter().filter(|t| *t == tok).count() as f64;
             let tf_con = con_t.iter().filter(|t| *t == tok).count() as f64;
 
-            let weighted_tf = 6.0 * tf_name
-                + 4.0 * tf_tags
-                + 3.0 * tf_domain
-                + 2.0 * tf_sum
-                + 1.5 * tf_con;
+            let weighted_tf =
+                6.0 * tf_name + 4.0 * tf_tags + 3.0 * tf_domain + 2.0 * tf_sum + 1.5 * tf_con;
 
             if weighted_tf > 0.0 {
                 score += idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + len_norm);
@@ -392,8 +389,9 @@ fn verify_tools(
         let resolved = resolve_tool_path(&entry.path);
         let path_ok = resolved.is_some();
 
-        let smoke_rejected =
-            run_tests && is_r2_or_higher(&entry.proof_rung) && is_smoke_only_test_cmd(&entry.test_cmd);
+        let smoke_rejected = run_tests
+            && is_r2_or_higher(&entry.proof_rung)
+            && is_smoke_only_test_cmd(&entry.test_cmd);
 
         let (test_ran, test_ok, exit_code, timed_out, test_msg) = if smoke_rejected {
             (
@@ -769,7 +767,12 @@ fn cmd_verify(args: &[String]) {
         }
     };
 
-    let report = match verify_tools(&entries, opts.name.as_deref(), opts.run_tests, VERIFY_TIMEOUT) {
+    let report = match verify_tools(
+        &entries,
+        opts.name.as_deref(),
+        opts.run_tests,
+        VERIFY_TIMEOUT,
+    ) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("vault-ctl verify: {err}");
@@ -985,15 +988,25 @@ mod tests {
 
         let md = render_atlas_markdown(&entries);
         let line_count = md.lines().count();
-        assert!(line_count <= ATLAS_MAX_LINES, "line count {line_count} > 100");
-        assert!(md.len() <= ATLAS_MAX_BYTES, "byte count {} > 6144", md.len());
+        assert!(
+            line_count <= ATLAS_MAX_LINES,
+            "line count {line_count} > 100"
+        );
+        assert!(
+            md.len() <= ATLAS_MAX_BYTES,
+            "byte count {} > 6144",
+            md.len()
+        );
 
         let (fm, body) = parse_frontmatter(&md);
         let missing = homelab_core::missing_atlas_frontmatter_keys(&fm);
         assert!(missing.is_empty(), "missing frontmatter keys: {missing:?}");
         assert_eq!(fm.get("id").map(String::as_str), Some("tool-vault"));
         assert_eq!(fm.get("layer").map(String::as_str), Some("L2"));
-        assert_eq!(fm.get("domain").map(String::as_str), Some("identity-and-agents"));
+        assert_eq!(
+            fm.get("domain").map(String::as_str),
+            Some("identity-and-agents")
+        );
         assert_eq!(fm.get("status").map(String::as_str), Some("verified"));
         assert_eq!(fm.get("private").map(String::as_str), Some("false"));
         assert!(body.contains("Vetted Function & Program Vault"));
@@ -1025,8 +1038,12 @@ mod tests {
         ] {
             assert!(is_smoke_only_test_cmd(cmd), "expected smoke-only: {cmd}");
         }
-        assert!(!is_smoke_only_test_cmd("python3 -m unittest discover -s /tmp -p 'test_*.py'"));
-        assert!(!is_smoke_only_test_cmd("hyperfine --runs 1 true >/dev/null"));
+        assert!(!is_smoke_only_test_cmd(
+            "python3 -m unittest discover -s /tmp -p 'test_*.py'"
+        ));
+        assert!(!is_smoke_only_test_cmd(
+            "hyperfine --runs 1 true >/dev/null"
+        ));
         assert!(!is_smoke_only_test_cmd("printf 'ok\\n' | rg -q '^ok$'"));
 
         // proof_rung R2+ must fail verify when test_cmd is smoke-only; R1 is exempt.

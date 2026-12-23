@@ -163,7 +163,11 @@ where
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config").join("homelab-rs").join("endpoints.env"))
+        .unwrap_or_else(|| {
+            home.join(".config")
+                .join("homelab-rs")
+                .join("endpoints.env")
+        })
 }
 
 fn parse_endpoints_env(raw: &str) -> HashMap<String, String> {
@@ -505,7 +509,10 @@ async fn run_json_cmd(bin: &str, args: &[String]) -> Vec<Value> {
     let program = sibling_or_path(bin);
     let output = match tokio::time::timeout(
         CMD_TIMEOUT,
-        Command::new(&program).args(args).kill_on_drop(true).output(),
+        Command::new(&program)
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     {
@@ -925,18 +932,60 @@ async fn searxng_search(
 }
 
 const RELEVANCE_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "from", "into", "over", "under", "that", "this",
-    "are", "was", "were", "has", "have", "had", "not", "but", "can", "will", "how",
-    "what", "when", "where", "which", "who", "why", "about", "using", "based",
-    "heavy", "local", "load", "interactive", "compare", "survey", "compile",
-    "evaluate", "benchmark", "benchmarks", "study", "analysis", "guide", "best",
-    "practices", "new", "vs", "versus",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "into",
+    "over",
+    "under",
+    "that",
+    "this",
+    "are",
+    "was",
+    "were",
+    "has",
+    "have",
+    "had",
+    "not",
+    "but",
+    "can",
+    "will",
+    "how",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "about",
+    "using",
+    "based",
+    "heavy",
+    "local",
+    "load",
+    "interactive",
+    "compare",
+    "survey",
+    "compile",
+    "evaluate",
+    "benchmark",
+    "benchmarks",
+    "study",
+    "analysis",
+    "guide",
+    "best",
+    "practices",
+    "new",
+    "vs",
+    "versus",
 ];
 
 const GENERIC_ACRONYMS: &[&str] = &[
-    "llm", "llms", "cpu", "gpu", "ram", "vram", "ssd", "hdd", "nvme", "api", "cli", "gui",
-    "tui", "tcp", "udp", "ssh", "dns", "tls", "ssl", "pdf", "mcp", "http", "https", "json",
-    "yaml", "html", "css", "sql", "xml", "bpf", "ebpf", "rpc", "sla", "slo", "jit",
+    "llm", "llms", "cpu", "gpu", "ram", "vram", "ssd", "hdd", "nvme", "api", "cli", "gui", "tui",
+    "tcp", "udp", "ssh", "dns", "tls", "ssl", "pdf", "mcp", "http", "https", "json", "yaml",
+    "html", "css", "sql", "xml", "bpf", "ebpf", "rpc", "sla", "slo", "jit",
 ];
 
 fn is_generic_hyphenated_modifier(lower: &str) -> bool {
@@ -948,17 +997,82 @@ fn is_generic_hyphenated_modifier(lower: &str) -> bool {
     }
     matches!(
         left,
-        "high" | "low" | "real" | "cross" | "multi" | "long" | "short" | "full" | "fine"
-            | "non" | "self" | "zero" | "single" | "dual" | "auto" | "pre" | "post" | "sub"
-            | "end" | "open" | "ai" | "rust" | "ebpf" | "kernel" | "thermal" | "memory"
-            | "cache" | "cpu" | "gpu" | "time" | "load" | "tail" | "path" | "user"
+        "high"
+            | "low"
+            | "real"
+            | "cross"
+            | "multi"
+            | "long"
+            | "short"
+            | "full"
+            | "fine"
+            | "non"
+            | "self"
+            | "zero"
+            | "single"
+            | "dual"
+            | "auto"
+            | "pre"
+            | "post"
+            | "sub"
+            | "end"
+            | "open"
+            | "ai"
+            | "rust"
+            | "ebpf"
+            | "kernel"
+            | "thermal"
+            | "memory"
+            | "cache"
+            | "cpu"
+            | "gpu"
+            | "time"
+            | "load"
+            | "tail"
+            | "path"
+            | "user"
     ) || matches!(
         right,
-        "based" | "driven" | "assisted" | "level" | "aware" | "oriented" | "focused" | "free"
-            | "safe" | "time" | "domain" | "noise" | "latency" | "scale" | "mode" | "wide"
-            | "bound" | "side" | "rate" | "step" | "hop" | "shot" | "pass" | "path" | "core"
-            | "thread" | "node" | "tier" | "layer" | "stage" | "bit" | "byte" | "acoustic"
-            | "optimized" | "specific" | "native" | "only" | "like" | "first" | "heavy"
+        "based"
+            | "driven"
+            | "assisted"
+            | "level"
+            | "aware"
+            | "oriented"
+            | "focused"
+            | "free"
+            | "safe"
+            | "time"
+            | "domain"
+            | "noise"
+            | "latency"
+            | "scale"
+            | "mode"
+            | "wide"
+            | "bound"
+            | "side"
+            | "rate"
+            | "step"
+            | "hop"
+            | "shot"
+            | "pass"
+            | "path"
+            | "core"
+            | "thread"
+            | "node"
+            | "tier"
+            | "layer"
+            | "stage"
+            | "bit"
+            | "byte"
+            | "acoustic"
+            | "optimized"
+            | "specific"
+            | "native"
+            | "only"
+            | "like"
+            | "first"
+            | "heavy"
     )
 }
 
@@ -991,13 +1105,12 @@ pub fn topic_entity_tokens(topic: &str) -> HashSet<String> {
         }
         let has_sep = trimmed.contains('_') || trimmed.contains('-');
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
-        let has_internal_upper = trimmed
-            .chars()
-            .skip(1)
-            .any(|c| c.is_ascii_uppercase());
+        let has_internal_upper = trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase());
         let is_all_upper = trimmed.chars().all(|c| c.is_ascii_uppercase()) && trimmed.len() >= 3;
         let is_vowelless_ident = lower.chars().all(|c| c.is_ascii_alphabetic())
-            && !lower.chars().any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'));
+            && !lower
+                .chars()
+                .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'));
         let is_mcp_ident = lower.len() > 3 && lower.ends_with("mcp");
         let is_comparison_subject = raw_tokens.get(idx + 1).is_some_and(|next| {
             matches!(
@@ -1025,11 +1138,18 @@ pub fn topic_entity_tokens(topic: &str) -> HashSet<String> {
 
 /// Returns `(entity_hits, total_score)` where each entity hit scores `3`
 /// and each ordinary topic token hit scores `1`.
-pub fn topic_relevance_detail(topic: &str, title: &str, url: &str, snippet: &str) -> (usize, usize) {
+pub fn topic_relevance_detail(
+    topic: &str,
+    title: &str,
+    url: &str,
+    snippet: &str,
+) -> (usize, usize) {
     let entities = topic_entity_tokens(topic);
     let mut ordinary_tokens: HashSet<String> = HashSet::new();
     for raw in topic.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-        let tok = raw.trim_matches(|c: char| c == '_' || c == '-').to_ascii_lowercase();
+        let tok = raw
+            .trim_matches(|c: char| c == '_' || c == '-')
+            .to_ascii_lowercase();
         if tok.len() >= 3
             && !RELEVANCE_STOPWORDS.contains(&tok.as_str())
             && !tok.chars().all(|c| c.is_ascii_digit())
@@ -1074,11 +1194,25 @@ fn is_peer_reviewed_academic_candidate(cand: &SearchCandidate, host: &str) -> bo
 
 const DEEP_SOURCES_PER_CHAPTER: usize = 5;
 const MAX_SOURCES_PER_HOST: usize = 2;
+const MAX_SOURCES_PER_HOST_DEEP_TOTAL: usize = 4;
+
+fn normalized_host_key(raw_url: &str) -> String {
+    let host = Url::parse(raw_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
 
 fn select_with_soft_host_cap<T, F>(
     items: Vec<T>,
     limit: usize,
     max_per_host: usize,
+    prior_host_counts: Option<&HashMap<String, usize>>,
+    max_total_per_host: usize,
     host_of: F,
 ) -> (Vec<T>, Vec<T>)
 where
@@ -1094,12 +1228,21 @@ where
     for item in items {
         if selected.len() < limit {
             let host = host_of(&item);
-            let count = if host.is_empty() {
+            let chapter_count = if host.is_empty() {
                 0
             } else {
                 host_counts.get(host).copied().unwrap_or(0)
             };
-            if host.is_empty() || count < max_per_host {
+            let prior_count = if host.is_empty() {
+                0
+            } else {
+                prior_host_counts
+                    .and_then(|m| m.get(host).copied())
+                    .unwrap_or(0)
+            };
+            let within_total =
+                prior_host_counts.is_none() || (prior_count + chapter_count) < max_total_per_host;
+            if host.is_empty() || (chapter_count < max_per_host && within_total) {
                 if !host.is_empty() {
                     *host_counts.entry(host.to_string()).or_insert(0) += 1;
                 }
@@ -1122,11 +1265,30 @@ where
     (selected, leftover)
 }
 
+#[cfg(test)]
 pub(crate) fn rank_and_filter_candidates(
     topic: &str,
     domain: &str,
     candidates: Vec<(usize, SearchCandidate)>,
     max_sources: usize,
+) -> Vec<SearchCandidate> {
+    rank_and_filter_candidates_with_host_budget(
+        topic,
+        domain,
+        candidates,
+        max_sources,
+        None,
+        MAX_SOURCES_PER_HOST_DEEP_TOTAL,
+    )
+}
+
+pub(crate) fn rank_and_filter_candidates_with_host_budget(
+    topic: &str,
+    domain: &str,
+    candidates: Vec<(usize, SearchCandidate)>,
+    max_sources: usize,
+    prior_host_counts: Option<&HashMap<String, usize>>,
+    max_total_per_host: usize,
 ) -> Vec<SearchCandidate> {
     struct ScoredCandidate {
         entity_hits: usize,
@@ -1146,7 +1308,10 @@ pub(crate) fn rank_and_filter_candidates(
             topic_relevance_detail(topic, &cand.title, &cand.canonical_url, &cand.snippet);
         let host = Url::parse(&cand.canonical_url)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            })
             .unwrap_or_default();
         let tier = source_host_tier(&host);
         let academic_eligible =
@@ -1199,9 +1364,16 @@ pub(crate) fn rank_and_filter_candidates(
                 academic_fallback.push(item);
             }
         }
-        // Soft per-host cap (max 2/host) preserves distinct primary sources before relaxing.
-        let (mut selected, leftover) =
-            select_with_soft_host_cap(primary, max_sources, MAX_SOURCES_PER_HOST, |s| &s.host_key);
+        // Soft per-host cap (max 2/host/chapter, plus optional cross-chapter budget) preserves
+        // distinct primary sources before relaxing.
+        let (mut selected, leftover) = select_with_soft_host_cap(
+            primary,
+            max_sources,
+            MAX_SOURCES_PER_HOST,
+            prior_host_counts,
+            max_total_per_host,
+            |s| &s.host_key,
+        );
         let mut overflow_academic: Vec<ScoredCandidate> = leftover
             .into_iter()
             .filter(|s| s.academic_eligible)
@@ -1217,6 +1389,8 @@ pub(crate) fn rank_and_filter_candidates(
                 overflow_academic,
                 needed,
                 MAX_SOURCES_PER_HOST,
+                prior_host_counts,
+                max_total_per_host,
                 |s| &s.host_key,
             );
             let evict = (selected.len() + extras.len()).saturating_sub(max_sources);
@@ -1234,8 +1408,14 @@ pub(crate) fn rank_and_filter_candidates(
         scored.retain(|s| s.total_score >= 1);
     }
     scored.sort_by(cmp_scored);
-    let (selected, _) =
-        select_with_soft_host_cap(scored, max_sources, MAX_SOURCES_PER_HOST, |s| &s.host_key);
+    let (selected, _) = select_with_soft_host_cap(
+        scored,
+        max_sources,
+        MAX_SOURCES_PER_HOST,
+        prior_host_counts,
+        max_total_per_host,
+        |s| &s.host_key,
+    );
     selected.into_iter().map(|s| s.cand).collect()
 }
 
@@ -1250,9 +1430,10 @@ async fn concurrent_search_and_dedup(
     engines: &str,
     max_sources: usize,
     global_seen: &mut HashSet<String>,
+    global_host_counts: &mut HashMap<String, usize>,
 ) -> Vec<SearchCandidate> {
     let fed_cfg = FederatedConfig::from_env_for(searxng_url);
-    concurrent_search_and_dedup_with_federated(
+    concurrent_search_and_dedup_inner(
         client,
         searxng_url,
         searxng_api_key,
@@ -1262,6 +1443,8 @@ async fn concurrent_search_and_dedup(
         engines,
         max_sources,
         global_seen,
+        Some(global_host_counts),
+        MAX_SOURCES_PER_HOST_DEEP_TOTAL,
         &fed_cfg,
     )
     .await
@@ -1279,6 +1462,38 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
     engines: &str,
     max_sources: usize,
     global_seen: &mut HashSet<String>,
+    fed_cfg: &FederatedConfig,
+) -> (Vec<SearchCandidate>, RetrievalStats) {
+    concurrent_search_and_dedup_inner(
+        client,
+        searxng_url,
+        searxng_api_key,
+        topic,
+        domain,
+        queries,
+        engines,
+        max_sources,
+        global_seen,
+        None,
+        MAX_SOURCES_PER_HOST_DEEP_TOTAL,
+        fed_cfg,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn concurrent_search_and_dedup_inner(
+    client: &Client,
+    searxng_url: &str,
+    searxng_api_key: Option<&str>,
+    topic: &str,
+    domain: &str,
+    queries: &[String],
+    engines: &str,
+    max_sources: usize,
+    global_seen: &mut HashSet<String>,
+    mut global_host_counts: Option<&mut HashMap<String, usize>>,
+    max_total_per_host: usize,
     fed_cfg: &FederatedConfig,
 ) -> (Vec<SearchCandidate>, RetrievalStats) {
     let started = Instant::now();
@@ -1309,7 +1524,11 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
         let mut fed_queries: Vec<String> = Vec::new();
         for q in queries {
             let trimmed = q.trim();
-            if !trimmed.is_empty() && !fed_queries.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            if !trimmed.is_empty()
+                && !fed_queries
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
                 fed_queries.push(trimmed.to_string());
                 if fed_queries.len() >= 2 {
                     break;
@@ -1340,7 +1559,11 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
             }
         }
         if academic_facets.is_empty() && !topic.trim().is_empty() {
-            academic_facets.extend(federated::distill_academic_facets(topic, 3).into_iter().take(2));
+            academic_facets.extend(
+                federated::distill_academic_facets(topic, 3)
+                    .into_iter()
+                    .take(2),
+            );
         }
 
         if route.openalex {
@@ -1397,7 +1620,8 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
                 let c = client.clone();
                 let fcfg = fed_cfg.clone();
                 let query = q.clone();
-                join_set.spawn(async move { (idx, federated::brave_search(&c, &fcfg, &query).await) });
+                join_set
+                    .spawn(async move { (idx, federated::brave_search(&c, &fcfg, &query).await) });
             }
         }
     }
@@ -1452,10 +1676,23 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
         dedup_and_merge_candidates(batches, global_seen);
     let unique_candidates = unique_cands.len();
 
-    let filtered = rank_and_filter_candidates(topic, domain, unique_cands, max_sources);
+    let filtered = rank_and_filter_candidates_with_host_budget(
+        topic,
+        domain,
+        unique_cands,
+        max_sources,
+        global_host_counts.as_deref(),
+        max_total_per_host,
+    );
     let mut selected = Vec::with_capacity(filtered.len());
     for cand in filtered {
         if record_global_seen(global_seen, &cand) {
+            if let Some(counts) = global_host_counts.as_deref_mut() {
+                let host_key = normalized_host_key(&cand.canonical_url);
+                if !host_key.is_empty() {
+                    *counts.entry(host_key).or_insert(0) += 1;
+                }
+            }
             selected.push(cand);
         }
     }
@@ -2050,7 +2287,10 @@ fn render_critique_markdown(report: &CritiqueReport) -> String {
     if report.passed {
         out.push_str("**Status:** passed");
     } else {
-        out.push_str(&format!("**Status:** flagged ({} issues)", report.issues.len()));
+        out.push_str(&format!(
+            "**Status:** flagged ({} issues)",
+            report.issues.len()
+        ));
     }
     if !report.issues.is_empty() {
         out.push_str("\n\n");
@@ -2467,15 +2707,14 @@ async fn run_novelty_diff(
         "[Novelty] {short_topic}\nTopic: {topic}\n\nExisting Atlas Notes (cite ONLY these exact wikilinks):\n{existing_ctx}Fresh Cold-Start Synthesis:\n{fresh_trunc}"
     );
 
-    let markdown = match call_fast_llm(client, cfg, SYSTEM_PROMPT_NOVELTY_AUDITOR, &prompt, 700)
-        .await
-    {
-        Ok(raw) => {
-            let no_think = strip_think_blocks(&raw);
-            sanitize_novelty_wikilinks(no_think.trim(), &compared_notes)
-        }
-        Err(err) => format!("Novelty diff skipped: {err}"),
-    };
+    let markdown =
+        match call_fast_llm(client, cfg, SYSTEM_PROMPT_NOVELTY_AUDITOR, &prompt, 700).await {
+            Ok(raw) => {
+                let no_think = strip_think_blocks(&raw);
+                sanitize_novelty_wikilinks(no_think.trim(), &compared_notes)
+            }
+            Err(err) => format!("Novelty diff skipped: {err}"),
+        };
 
     Some(NoveltyReport {
         compared_notes,
@@ -2571,17 +2810,11 @@ async fn run_brief(
     let plan_prompt = format!(
         "Return a JSON array of 3 sharp, diverse web search queries to research this question. Output JSON only.\nQuestion: {question}"
     );
-    let planned = call_fast_llm(
-        client,
-        cfg,
-        SYSTEM_PROMPT_SCOUT_PLANNER,
-        &plan_prompt,
-        180,
-    )
-    .await
-    .ok()
-    .map(|raw| parse_string_list(&raw, 3))
-    .unwrap_or_default();
+    let planned = call_fast_llm(client, cfg, SYSTEM_PROMPT_SCOUT_PLANNER, &plan_prompt, 180)
+        .await
+        .ok()
+        .map(|raw| parse_string_list(&raw, 3))
+        .unwrap_or_default();
 
     let queries = if planned.is_empty() {
         vec![question.to_string()]
@@ -3157,7 +3390,8 @@ fn strip_inline_markdown_noise(s: &str) -> String {
 
 fn extract_tldr_summary(exec_summary: &str, topic: &str, unique_urls: usize) -> String {
     let short_title = clean_display_title("", topic);
-    let fallback = format!("Deep research dossier on {short_title} ({unique_urls} unique sources).");
+    let fallback =
+        format!("Deep research dossier on {short_title} ({unique_urls} unique sources).");
     if exec_summary.trim().is_empty()
         || exec_summary
             .to_ascii_lowercase()
@@ -3188,7 +3422,9 @@ fn extract_tldr_summary(exec_summary: &str, topic: &str, unique_urls: usize) -> 
         }
         if trimmed.starts_with('#')
             || trimmed.starts_with('|')
-            || trimmed.to_ascii_lowercase().contains("final synthesis failed")
+            || trimmed
+                .to_ascii_lowercase()
+                .contains("final synthesis failed")
         {
             if !prose_lines.is_empty() {
                 break;
@@ -3210,7 +3446,10 @@ fn extract_tldr_summary(exec_summary: &str, topic: &str, unique_urls: usize) -> 
     let mut first_sentence = cleaned.as_str();
     let bytes = cleaned.as_bytes();
     for (idx, b) in bytes.iter().enumerate() {
-        if matches!(*b, b'.' | b'!' | b'?') && idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_whitespace() {
+        if matches!(*b, b'.' | b'!' | b'?')
+            && idx + 1 < bytes.len()
+            && bytes[idx + 1].is_ascii_whitespace()
+        {
             first_sentence = &cleaned[..=idx];
             break;
         }
@@ -3410,6 +3649,7 @@ async fn run_deep(
 
     let producer = tokio::spawn(async move {
         let mut global_seen: HashSet<String> = HashSet::new();
+        let mut global_host_counts: HashMap<String, usize> = HashMap::new();
         let mut next_idx: usize = 1;
 
         for (sec_i, section_title) in p_sections.into_iter().enumerate() {
@@ -3459,6 +3699,7 @@ async fn run_deep(
                 engines,
                 DEEP_SOURCES_PER_CHAPTER,
                 &mut global_seen,
+                &mut global_host_counts,
             )
             .await;
             let sec_sources = fetch_sources(&p_client, candidates, next_idx).await;
@@ -3629,9 +3870,8 @@ async fn run_deep(
         },
     };
 
-    let mut core_sections = format!(
-        "# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}"
-    );
+    let mut core_sections =
+        format!("# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}");
     let sources_md = format_sources_markdown(&all_sources);
     let mut core_body = format!("{core_sections}\n\n{sources_md}");
     let unique_urls = all_sources.len();
@@ -3816,14 +4056,12 @@ async fn run_deep(
                 .map(|(t, b)| format!("## {t}\n\n{b}"))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            core_sections = format!(
-                "# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}"
-            );
+            core_sections =
+                format!("# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}");
             core_body = format!("{core_sections}\n\n{sources_md}");
             quality = evaluate_report_quality(&core_body, unique_urls);
-            critique = Some(
-                run_blind_critique(client, cfg, topic, &core_sections, &all_sources).await,
-            );
+            critique =
+                Some(run_blind_critique(client, cfg, topic, &core_sections, &all_sources).await);
         }
     }
 
@@ -4531,7 +4769,8 @@ async fn cmd_deep(cfg: &Config, args: &[String]) {
         parsed.enable_critique,
         parsed.enable_novelty,
     )
-    .await {
+    .await
+    {
         Ok(o) => o,
         Err(err) => {
             eprintln!("research-rs deep: {err}");
@@ -4581,7 +4820,9 @@ mod tests {
         dir
     }
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
         let mut buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 2048];
         let header_end = loop {
@@ -4653,7 +4894,10 @@ mod tests {
     #[test]
     fn test_parse_string_list_and_domain_routing() {
         let json_list = "```json\n[\"rust zfs\", \"nvme pcie\", \"rust zfs\"]\n```";
-        assert_eq!(parse_string_list(json_list, 3), vec!["rust zfs", "nvme pcie"]);
+        assert_eq!(
+            parse_string_list(json_list, 3),
+            vec!["rust zfs", "nvme pcie"]
+        );
 
         let numbered = "1. alpha beta\n2. gamma delta\n3. epsilon\n4. extra";
         assert_eq!(
@@ -4662,10 +4906,22 @@ mod tests {
         );
 
         assert_eq!(route_domain("LLM quantization on GPU", "vram"), "ai-and-ml");
-        assert_eq!(route_domain("WireGuard VLAN routing", "tcp quic"), "networking-and-protocols");
-        assert_eq!(route_domain("Ghidra binary exploit", "cve sandbox"), "security-and-re");
-        assert_eq!(route_domain("Dell R740 Xeon ZFS", "nvme pcie"), "systems-and-hardware");
-        assert_eq!(strip_think_blocks("<think>hidden</think>visible"), "visible");
+        assert_eq!(
+            route_domain("WireGuard VLAN routing", "tcp quic"),
+            "networking-and-protocols"
+        );
+        assert_eq!(
+            route_domain("Ghidra binary exploit", "cve sandbox"),
+            "security-and-re"
+        );
+        assert_eq!(
+            route_domain("Dell R740 Xeon ZFS", "nvme pcie"),
+            "systems-and-hardware"
+        );
+        assert_eq!(
+            strip_think_blocks("<think>hidden</think>visible"),
+            "visible"
+        );
     }
 
     #[tokio::test]
@@ -4697,15 +4953,20 @@ mod tests {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let content = if prompt.contains("search queries") {
-                            json!(["rust async runtime", "tokio epoll benchmark", "rust io_uring"])
-                                .to_string()
+                            json!([
+                                "rust async runtime",
+                                "tokio epoll benchmark",
+                                "rust io_uring"
+                            ])
+                            .to_string()
                         } else {
                             make_long_prose("Brief synthesis:", &[1, 2, 3, 4])
                         };
                         let resp = json!({
                             "choices": [{"message": {"content": content}}]
                         });
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         let results = json!({
                             "results": [
@@ -4720,7 +4981,8 @@ mod tests {
                                 {"url": format!("{b}/page/offtopic"), "title": "Financial LLMs", "content": "unrelated noise"}
                             ]
                         });
-                        write_http_response(&mut stream, "application/json", &results.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &results.to_string())
+                            .await;
                     } else if target.starts_with("/page/") {
                         let html = format!(
                             "<html><script>bad()</script><nav>menu</nav><body><p>Clean content from {target} &amp; benchmarks.</p></body></html>"
@@ -4769,7 +5031,11 @@ mod tests {
         assert_eq!(out.sources.len(), 4);
         // Loopback candidate URLs are blocked by SSRF protection, so excerpts fall back to snippets.
         assert!(out.sources.iter().any(|s| s.excerpt == "snippet 1"));
-        assert!(!out.sources.iter().any(|s| s.excerpt.contains("Clean content from /page/1")));
+        assert!(
+            !out.sources
+                .iter()
+                .any(|s| s.excerpt.contains("Clean content from /page/1"))
+        );
         assert!(!out.sources.iter().any(|s| s.url.contains("offtopic")));
         assert!(!out.sources.iter().any(|s| s.excerpt.contains("bad()")));
         assert!(out.brief_markdown.contains("## Sources"));
@@ -4786,11 +5052,15 @@ mod tests {
             );
         }
         assert_eq!(
-            logged[0].pointer("/messages/0/content").and_then(Value::as_str),
+            logged[0]
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str),
             Some(SYSTEM_PROMPT_SCOUT_PLANNER)
         );
         assert_eq!(
-            logged[1].pointer("/messages/0/content").and_then(Value::as_str),
+            logged[1]
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str),
             Some(SYSTEM_PROMPT_SYNTHESIS_ANALYST)
         );
         let _ = fs::remove_dir_all(&cfg.atlas_dir);
@@ -4827,7 +5097,8 @@ mod tests {
                         let resp = json!({
                             "choices": [{"message": {"content": content}}]
                         });
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/fast/v1/chat/completions") {
                         let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
                         f_log.lock().unwrap().push(req_json.clone());
@@ -4847,7 +5118,8 @@ mod tests {
                         let resp = json!({
                             "choices": [{"message": {"content": content}}]
                         });
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         // Return overlapping URLs across sections to exercise global dedup.
                         let results = json!({
@@ -4858,9 +5130,12 @@ mod tests {
                                 {"url": "https://sub.surveymonkey.com/r/junk", "title": "Survey", "content": "junk"}
                             ]
                         });
-                        write_http_response(&mut stream, "application/json", &results.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &results.to_string())
+                            .await;
                     } else if target.starts_with("/paper/") {
-                        let html = format!("<html><body><article>Paper text for {target}</article></body></html>");
+                        let html = format!(
+                            "<html><body><article>Paper text for {target}</article></body></html>"
+                        );
                         write_http_response(&mut stream, "text/html", &html).await;
                     } else {
                         write_http_response(&mut stream, "text/plain", "not found").await;
@@ -4914,7 +5189,10 @@ mod tests {
 
         let note_path = PathBuf::from(&out.note_path);
         assert!(note_path.is_file());
-        assert!(out.note_path.contains("20-research-and-literature/ai-and-ml/papers/"));
+        assert!(
+            out.note_path
+                .contains("20-research-and-literature/ai-and-ml/papers/")
+        );
 
         let note_text = fs::read_to_string(&note_path).unwrap();
         let (fm, body) = parse_frontmatter(&note_text);
@@ -4943,7 +5221,9 @@ mod tests {
             );
         }
         assert_eq!(
-            p_reqs[3].get("reasoning_budget_tokens").and_then(Value::as_u64),
+            p_reqs[3]
+                .get("reasoning_budget_tokens")
+                .and_then(Value::as_u64),
             Some(256)
         );
         assert_eq!(
@@ -4951,7 +5231,9 @@ mod tests {
             Some(700)
         );
         assert_eq!(
-            p_reqs[3].pointer("/messages/0/content").and_then(Value::as_str),
+            p_reqs[3]
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str),
             Some(SYSTEM_PROMPT_SYNTHESIS_ANALYST)
         );
         assert!(
@@ -5046,19 +5328,52 @@ mod tests {
 
         let status_json: Value =
             serde_json::from_str(&fs::read_to_string(&status_path).unwrap()).unwrap();
-        assert_eq!(status_json.get("active").and_then(Value::as_bool), Some(false));
-        assert_eq!(status_json.get("stage").and_then(Value::as_str), Some("complete"));
+        assert_eq!(
+            status_json.get("active").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            status_json.get("stage").and_then(Value::as_str),
+            Some("complete")
+        );
         assert_eq!(
             status_json.get("topic").and_then(Value::as_str),
             Some("Dual-GPU LLM Inference Quantization")
         );
-        assert_eq!(status_json.get("unique_urls").and_then(Value::as_u64), Some(3));
-        assert_eq!(status_json.get("section_total").and_then(Value::as_u64), Some(3));
-        assert_eq!(status_json.get("section_idx").and_then(Value::as_u64), Some(3));
-        assert_eq!(status_json.get("pid").and_then(Value::as_u64), Some(process::id() as u64));
-        assert!(status_json.get("job_id").and_then(Value::as_str).is_some_and(|s| s.starts_with("deep-")));
-        assert!(status_json.get("started_at").and_then(Value::as_u64).is_some());
-        assert!(status_json.get("updated_ts").and_then(Value::as_u64).is_some());
+        assert_eq!(
+            status_json.get("unique_urls").and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            status_json.get("section_total").and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            status_json.get("section_idx").and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            status_json.get("pid").and_then(Value::as_u64),
+            Some(process::id() as u64)
+        );
+        assert!(
+            status_json
+                .get("job_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("deep-"))
+        );
+        assert!(
+            status_json
+                .get("started_at")
+                .and_then(Value::as_u64)
+                .is_some()
+        );
+        assert!(
+            status_json
+                .get("updated_ts")
+                .and_then(Value::as_u64)
+                .is_some()
+        );
         assert!(!vault.join("live_jobs").join("deep-custom-1.json").exists());
 
         let _ = fs::remove_dir_all(&vault);
@@ -5119,7 +5434,8 @@ mod tests {
                 "data: [DONE]\n\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"ignored-after-done\"}}]}\n\n"
             );
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             stream.write_all(headers.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();
 
@@ -5169,7 +5485,10 @@ mod tests {
         );
         let req = captured_body.lock().unwrap();
         assert_eq!(req.get("stream").and_then(Value::as_bool), Some(true));
-        assert_eq!(req.get("model").and_then(Value::as_str), Some("qwen3.5-4b-drafter"));
+        assert_eq!(
+            req.get("model").and_then(Value::as_str),
+            Some("qwen3.5-4b-drafter")
+        );
         assert_eq!(
             req.pointer("/messages/0/content").and_then(Value::as_str),
             Some(SYSTEM_PROMPT_SCOUT_PLANNER)
@@ -5247,7 +5566,8 @@ mod tests {
 
     #[test]
     fn test_topic_relevance_filter_drops_off_topic_noise() {
-        let topic = "Linux scx_lavd vs scx_bpfland sched_ext schedulers for interactive Wayland desktops";
+        let topic =
+            "Linux scx_lavd vs scx_bpfland sched_ext schedulers for interactive Wayland desktops";
         assert_eq!(
             topic_relevance_score(
                 topic,
@@ -5347,8 +5667,18 @@ mod tests {
         let entities = topic_entity_tokens(
             "Compare scx_lavd vs scx_bpfland sched_ext vllm GhidraMCP nrf52840 in 2026",
         );
-        for expected in ["scx_lavd", "scx_bpfland", "sched_ext", "vllm", "ghidramcp", "nrf52840"] {
-            assert!(entities.contains(expected), "missing {expected} in {entities:?}");
+        for expected in [
+            "scx_lavd",
+            "scx_bpfland",
+            "sched_ext",
+            "vllm",
+            "ghidramcp",
+            "nrf52840",
+        ] {
+            assert!(
+                entities.contains(expected),
+                "missing {expected} in {entities:?}"
+            );
         }
         assert!(!entities.contains("2026"));
         assert!(!entities.contains("compare"));
@@ -5362,7 +5692,8 @@ mod tests {
         assert!(lc_entities.contains("ghidramcp"));
         assert!(lc_entities.contains("vllm"));
 
-        let topic = "Linux scx_lavd vs scx_bpfland sched_ext schedulers for interactive Wayland desktops";
+        let topic =
+            "Linux scx_lavd vs scx_bpfland sched_ext schedulers for interactive Wayland desktops";
         let (eh_noise, ts_noise) = topic_relevance_detail(
             topic,
             "Linux desktop compositor tips",
@@ -5420,8 +5751,7 @@ mod tests {
 
         // Fallback when zero candidates match entity tokens: still drops non-AI arXiv!
         let fallback_cands = vec![cands[0].clone(), cands[1].clone()];
-        let fb_out =
-            rank_and_filter_candidates(topic, "systems-and-hardware", fallback_cands, 4);
+        let fb_out = rank_and_filter_candidates(topic, "systems-and-hardware", fallback_cands, 4);
         assert_eq!(fb_out.len(), 1);
         assert_eq!(fb_out[0].canonical_url, "https://example.com/generic-linux");
 
@@ -5438,9 +5768,18 @@ mod tests {
         );
         assert!(entities.contains("io_uring"));
         assert!(entities.contains("wireguard"));
-        assert!(!entities.contains("high-latency"), "modifier should not be mandatory entity: {entities:?}");
-        assert!(!entities.contains("ai-assisted"), "modifier should not be mandatory entity: {entities:?}");
-        assert!(!entities.contains("cross-domain"), "modifier should not be mandatory entity: {entities:?}");
+        assert!(
+            !entities.contains("high-latency"),
+            "modifier should not be mandatory entity: {entities:?}"
+        );
+        assert!(
+            !entities.contains("ai-assisted"),
+            "modifier should not be mandatory entity: {entities:?}"
+        );
+        assert!(
+            !entities.contains("cross-domain"),
+            "modifier should not be mandatory entity: {entities:?}"
+        );
 
         // Entity-less systems topic must NOT drop relevant arXiv papers.
         let entityless_topic = "formal verification of kernel memory isolation";
@@ -5454,12 +5793,8 @@ mod tests {
                 ..Default::default()
             },
         )];
-        let kept = rank_and_filter_candidates(
-            entityless_topic,
-            "systems-and-hardware",
-            arxiv_cand,
-            4,
-        );
+        let kept =
+            rank_and_filter_candidates(entityless_topic, "systems-and-hardware", arxiv_cand, 4);
         assert_eq!(
             kept.len(),
             1,
@@ -5469,7 +5804,8 @@ mod tests {
 
     #[test]
     fn test_rank_and_filter_reserves_academic_slots_on_brand_anchored_prompt() {
-        let topic = "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
+        let topic =
+            "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
         let openzfs_docs: Vec<(usize, SearchCandidate)> = (0..5)
             .map(|i| {
                 (
@@ -5528,7 +5864,8 @@ mod tests {
         let generic_blog = (
             13,
             SearchCandidate {
-                canonical_url: "https://example.com/stochastic-queueing-eviction-models".to_string(),
+                canonical_url: "https://example.com/stochastic-queueing-eviction-models"
+                    .to_string(),
                 title: "Stochastic Queueing Models and Eviction Policy Scheduling".to_string(),
                 snippet: "Blog post about stochastic queueing models and eviction policy."
                     .to_string(),
@@ -5567,7 +5904,10 @@ mod tests {
             .iter()
             .filter(|c| c.canonical_url.contains("openzfs.github.io"))
             .count();
-        assert_eq!(brand_count, 3, "should retain 3 brand-anchored docs + 2 academic slots");
+        assert_eq!(
+            brand_count, 3,
+            "should retain 3 brand-anchored docs + 2 academic slots"
+        );
 
         // max_sources = 3 -> reserves 1 peer-reviewed academic slot alongside 2 OpenZFS docs.
         let out3 = rank_and_filter_candidates(topic, "systems-and-hardware", all_cands, 3);
@@ -5576,7 +5916,10 @@ mod tests {
             .iter()
             .filter(|c| matches!(c.provider.as_deref(), Some("openalex" | "arxiv")))
             .count();
-        assert_eq!(acad_count3, 1, "max_sources=3 should reserve exactly 1 academic slot");
+        assert_eq!(
+            acad_count3, 1,
+            "max_sources=3 should reserve exactly 1 academic slot"
+        );
 
         // Low-score academic papers (< 3) alone must NOT displace brand docs.
         let mut only_low = openzfs_docs.clone();
@@ -5615,7 +5958,10 @@ mod tests {
             .iter()
             .filter(|c| matches!(c.provider.as_deref(), Some("openalex" | "arxiv")))
             .count();
-        assert_eq!(acad_mixed, 2, "should cap total reserved academic slots at 2");
+        assert_eq!(
+            acad_mixed, 2,
+            "should cap total reserved academic slots at 2"
+        );
         assert!(
             out_mixed
                 .iter()
@@ -5629,7 +5975,8 @@ mod tests {
         // 1. Brand-anchored deep chapter (max_sources = DEEP_SOURCES_PER_CHAPTER = 5):
         // 4 high-scoring openzfs.github.io pages must be soft-capped at 2 so a distinct primary
         // source (lwn.net / usenix.org) wins the 3rd non-academic slot alongside 2 reserved academic slots.
-        let topic = "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
+        let topic =
+            "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
         let mut cands: Vec<(usize, SearchCandidate)> = (0..4)
             .map(|i| {
                 (
@@ -5705,15 +6052,21 @@ mod tests {
             .filter(|c| c.canonical_url.contains("openzfs.github.io"))
             .count();
         assert_eq!(
-            openzfs_count, 2,
+            openzfs_count,
+            2,
             "soft per-host cap must limit openzfs.github.io to 2 pages when distinct primary sources exist: {:?}",
-            out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+            out.iter()
+                .map(|c| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
         );
         assert!(
             out.iter()
-                .any(|c| c.canonical_url.contains("lwn.net") || c.canonical_url.contains("usenix.org")),
+                .any(|c| c.canonical_url.contains("lwn.net")
+                    || c.canonical_url.contains("usenix.org")),
             "distinct primary host (lwn.net/usenix.org) must claim the 3rd non-academic slot: {:?}",
-            out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+            out.iter()
+                .map(|c| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
         );
         let academic_count = out
             .iter()
@@ -5782,9 +6135,13 @@ mod tests {
             .filter(|c| c.canonical_url.contains("docs.kernel.org"))
             .count();
         assert_eq!(
-            kernel_count, 2,
+            kernel_count,
+            2,
             "docs.kernel.org must be capped at 2 when distinct hosts fill remaining slots: {:?}",
-            generic_out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+            generic_out
+                .iter()
+                .map(|c| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
         );
 
         // 3. Clean relaxation when fewer than max_sources total capped candidates exist,
@@ -5838,13 +6195,19 @@ mod tests {
         ];
         // With max_sources = 3, www.kernel.org + kernel.org are normalized to kernel.org (cap 2),
         // letting lwn.net take slot 3.
-        let out3 =
-            rank_and_filter_candidates(generic_topic, "systems-and-hardware", scarce_cands.clone(), 3);
+        let out3 = rank_and_filter_candidates(
+            generic_topic,
+            "systems-and-hardware",
+            scarce_cands.clone(),
+            3,
+        );
         assert_eq!(out3.len(), 3);
         assert!(
             out3.iter().any(|c| c.canonical_url.contains("lwn.net")),
             "www.kernel.org and kernel.org must share the 2-page host cap so lwn.net enters slot 3: {:?}",
-            out3.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+            out3.iter()
+                .map(|c| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
         );
         // With max_sources = 5 and only 5 candidates total across 2 hosts, soft cap relaxes cleanly to 5.
         let out_relaxed =
@@ -5970,9 +6333,229 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_deep_cross_chapter_soft_host_budget_caps_dominant_host_and_relaxes() {
+        // Scenario 1: Abundant distinct hosts across 3 chapters.
+        // Each chapter offers 4 high-scoring pages on 127.0.0.1 plus 5 distinct loopback hosts
+        // (127.0.0.2..=127.0.0.6). The soft cross-chapter budget (max 4/host across 3 chapters)
+        // must cap 127.0.0.1 at 4 total pages (2+2+0) instead of 6 (2+2+2), while still selecting
+        // 15 unique sources total.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let search_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc_srv = Arc::clone(&search_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&sc_srv);
+                tokio::spawn(async move {
+                    let Some((_method, target, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if target.starts_with("/primary/v1/chat/completions") {
+                        let content = make_long_prose("Chapter findings:", &[1, 2, 3]);
+                        let resp = json!({ "choices": [{"message": {"content": content}}] });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/fast/v1/chat/completions") {
+                        let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let prompt = req_json
+                            .pointer("/messages/1/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let content = if prompt.contains("chapter titles") {
+                            json!(["Architecture", "Queueing Models", "Benchmarks"]).to_string()
+                        } else if prompt.contains("Executive Summary") {
+                            "Executive summary [1] [2] [3].".to_string()
+                        } else if prompt.contains("search queries") {
+                            json!(["openzfs queueing q1"]).to_string()
+                        } else {
+                            "- Compressed evidence [1] [2].".to_string()
+                        };
+                        let resp = json!({ "choices": [{"message": {"content": content}}] });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/search") {
+                        let call_id = sc.fetch_add(1, Ordering::Relaxed);
+                        let mut results: Vec<Value> = (0..4)
+                            .map(|k| {
+                                json!({
+                                    "url": format!("http://127.0.0.1/dom-ch{call_id}-src{k}"),
+                                    "title": format!("OpenZFS ARC Queueing Models Guide {call_id}-{k}"),
+                                    "content": "OpenZFS ARC stochastic queueing models deep tuning."
+                                })
+                            })
+                            .collect();
+                        for host_octet in 2..=6 {
+                            results.push(json!({
+                                "url": format!("http://127.0.0.{host_octet}/alt-ch{call_id}-h{host_octet}"),
+                                "title": format!("OpenZFS Study {call_id}-{host_octet}"),
+                                "content": "OpenZFS ARC analysis."
+                            }));
+                        }
+                        let resp = json!({ "results": results });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else {
+                        write_http_response(&mut stream, "text/plain", "not found").await;
+                    }
+                });
+            }
+        });
+
+        let vault = temp_vault_dir("deep-xch-budget");
+        let cfg = Config {
+            fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+            fast_model: "mock-fast".into(),
+            primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+            primary_model: "mock-primary".into(),
+            router_url: None,
+            router_api_key: None,
+            status_path: vault.join("research_rs_live.json"),
+            history_path: vault.join("research_rs_history.json"),
+            searxng_url: base.clone(),
+            offline_wiki_url: base.clone(),
+            wiki_api_url: format!("{base}/api/search"),
+            atlas_dir: vault.clone(),
+            max_repair_chapters: DEFAULT_MAX_REPAIR_CHAPTERS,
+            repair_concurrency: DEFAULT_REPAIR_CONCURRENCY,
+        };
+
+        let client = build_http_client();
+        let out = run_deep(
+            &client,
+            &cfg,
+            "OpenZFS ARC stochastic queueing models",
+            None,
+            &vault,
+            3,
+            Some("deep-xch-budget-1"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(out.unique_urls, 15, "3 chapters * 5 sources = 15");
+        let note_md = fs::read_to_string(&out.note_path).unwrap();
+        let dom_hits = note_md.matches("http://127.0.0.1/dom-").count();
+        assert_eq!(
+            dom_hits, 4,
+            "soft cross-chapter host budget must cap dominant host at 4 pages across 3 chapters when distinct hosts exist"
+        );
+    }
+
+    #[test]
+    fn test_cross_chapter_host_budget_partial_remaining_www_and_scarce_relaxation() {
+        let topic = "OpenZFS ARC eviction policy tuning";
+        let mut prior = HashMap::new();
+        prior.insert("openzfs.github.io".to_string(), 3usize);
+
+        let cands: Vec<(usize, SearchCandidate)> = vec![
+            (
+                0,
+                SearchCandidate {
+                    canonical_url: "https://www.openzfs.github.io/openzfs-docs/arc-a.html"
+                        .to_string(),
+                    title: "OpenZFS ARC Eviction Policy A".to_string(),
+                    snippet: "OpenZFS ARC tuning A.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                SearchCandidate {
+                    canonical_url: "https://openzfs.github.io/openzfs-docs/arc-b.html".to_string(),
+                    title: "OpenZFS ARC Eviction Policy B".to_string(),
+                    snippet: "OpenZFS ARC tuning B.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                SearchCandidate {
+                    canonical_url: "https://lwn.net/Articles/1001/".to_string(),
+                    title: "OpenZFS ARC Eviction on Linux".to_string(),
+                    snippet: "LWN coverage of OpenZFS ARC.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                3,
+                SearchCandidate {
+                    canonical_url: "https://www.usenix.org/conference/fast24/arc".to_string(),
+                    title: "OpenZFS ARC Study".to_string(),
+                    snippet: "USENIX OpenZFS ARC analysis.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        // Prior count = 3 -> only 1 more openzfs.github.io (incl. www.) allowed before deferring.
+        let out = rank_and_filter_candidates_with_host_budget(
+            topic,
+            "systems-and-hardware",
+            cands,
+            3,
+            Some(&prior),
+            MAX_SOURCES_PER_HOST_DEEP_TOTAL,
+        );
+        assert_eq!(out.len(), 3);
+        let zfs_hits = out
+            .iter()
+            .filter(|c| c.canonical_url.contains("openzfs.github.io"))
+            .count();
+        assert_eq!(
+            zfs_hits, 1,
+            "partial remaining budget (4 - 3 = 1) must allow exactly 1 more page across www. alias"
+        );
+
+        // Scarce sources: even when prior == 4, soft budget relaxes cleanly to fill max_sources.
+        prior.insert("openzfs.github.io".to_string(), 4usize);
+        let scarce: Vec<(usize, SearchCandidate)> = (0..5)
+            .map(|i| {
+                (
+                    i,
+                    SearchCandidate {
+                        canonical_url: format!("https://openzfs.github.io/openzfs-docs/s-{i}.html"),
+                        title: format!("OpenZFS ARC Scarce {i}"),
+                        snippet: "OpenZFS ARC eviction policy.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let relaxed = rank_and_filter_candidates_with_host_budget(
+            topic,
+            "systems-and-hardware",
+            scarce,
+            5,
+            Some(&prior),
+            MAX_SOURCES_PER_HOST_DEEP_TOTAL,
+        );
+        assert_eq!(
+            relaxed.len(),
+            5,
+            "soft cross-chapter host budget must relax cleanly when no distinct sources exist"
+        );
+    }
+
+    #[tokio::test]
     async fn test_query_offline_wiki_unreachable_returns_empty() {
         let client = build_http_client();
-        let hits = query_offline_wiki(&client, "http://127.0.0.1:1/api/search", "sched_ext", 5).await;
+        let hits =
+            query_offline_wiki(&client, "http://127.0.0.1:1/api/search", "sched_ext", 5).await;
         assert!(hits.is_empty());
     }
 
@@ -6008,21 +6591,25 @@ mod tests {
             no_space
         );
         let plain = "Benchmarks show lower p99 latency.";
+        assert_eq!(strip_leading_duplicate_heading(plain, "Benchmarks"), plain);
         assert_eq!(
-            strip_leading_duplicate_heading(plain, "Benchmarks"),
-            plain
+            strip_leading_duplicate_heading("## Benchmarks\n\n", "Benchmarks"),
+            ""
         );
-        assert_eq!(strip_leading_duplicate_heading("## Benchmarks\n\n", "Benchmarks"), "");
     }
 
     #[test]
     fn test_short_topic_label() {
-        assert_eq!(short_topic_label("Dual-GPU LLM Quantization"), "Dual-GPU LLM Quantization");
+        assert_eq!(
+            short_topic_label("Dual-GPU LLM Quantization"),
+            "Dual-GPU LLM Quantization"
+        );
         assert_eq!(
             short_topic_label("one two three four five six seven eight nine ten"),
             "one two three four five six seven eight"
         );
-        let long = "supercalifragilisticexpialidocious1234567890abcdefghijklmnopqrstuvwxyz extra words";
+        let long =
+            "supercalifragilisticexpialidocious1234567890abcdefghijklmnopqrstuvwxyz extra words";
         let shortened = short_topic_label(long);
         assert!(shortened.chars().count() <= 60);
         assert!(!shortened.is_empty());
@@ -6030,7 +6617,10 @@ mod tests {
 
     #[test]
     fn test_sanitize_job_filename_and_live_job_lifecycle() {
-        assert_eq!(sanitize_job_filename("deep/job:1?a=b_2-3"), "deepjob1ab_2-3");
+        assert_eq!(
+            sanitize_job_filename("deep/job:1?a=b_2-3"),
+            "deepjob1ab_2-3"
+        );
         assert_eq!(sanitize_job_filename("///   :::"), "job");
         assert_eq!(sanitize_job_filename(""), "job");
 
@@ -6053,7 +6643,8 @@ mod tests {
         );
         assert!(status_path.is_file());
         assert!(job_path.is_file());
-        let job_json: Value = serde_json::from_str(&fs::read_to_string(&job_path).unwrap()).unwrap();
+        let job_json: Value =
+            serde_json::from_str(&fs::read_to_string(&job_path).unwrap()).unwrap();
         assert_eq!(job_json["active"], true);
         assert_eq!(job_json["job_id"], raw_id);
         assert_eq!(job_json["pid"], process::id());
@@ -6137,7 +6728,11 @@ mod tests {
             and [[30-projects/homeserver/01-literature-review#sec1]] \
             but not [[20-research-and-literature/fake/nonexistent]] or [[hallucinated|Alias]].";
         let sanitized = sanitize_novelty_wikilinks(input, &allowed);
-        assert!(sanitized.contains("[[20-research-and-literature/ai-and-ml/papers/2026-abcd1234-flash|Flash]]"));
+        assert!(
+            sanitized.contains(
+                "[[20-research-and-literature/ai-and-ml/papers/2026-abcd1234-flash|Flash]]"
+            )
+        );
         assert!(sanitized.contains("[[30-projects/homeserver/01-literature-review#sec1]]"));
         assert!(sanitized.contains("`20-research-and-literature/fake/nonexistent`"));
         assert!(!sanitized.contains("[[20-research-and-literature/fake/nonexistent]]"));
@@ -6185,15 +6780,20 @@ mod tests {
                             })
                             .to_string()
                         } else if prompt.contains("search queries") {
-                            json!(["rust async runtime", "tokio epoll benchmark", "rust io_uring"])
-                                .to_string()
+                            json!([
+                                "rust async runtime",
+                                "tokio epoll benchmark",
+                                "rust io_uring"
+                            ])
+                            .to_string()
                         } else {
                             make_long_prose("Brief synthesis:", &[1, 2, 3, 4])
                         };
                         let resp = json!({
                             "choices": [{"message": {"content": content}}]
                         });
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         let results = json!({
                             "results": [
@@ -6203,7 +6803,8 @@ mod tests {
                                 {"url": format!("{b}/page/4"), "title": "Async Rust Perf", "content": "tokio vs io_uring snippet 4"}
                             ]
                         });
-                        write_http_response(&mut stream, "application/json", &results.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &results.to_string())
+                            .await;
                     } else if target.starts_with("/page/") {
                         let html = format!(
                             "<html><body><p>Clean content from {target} for Tokio and io_uring.</p></body></html>"
@@ -6247,7 +6848,11 @@ mod tests {
         server.abort();
 
         // Core quality must remain unaffected by the critique text containing "Final synthesis failed".
-        assert!(out.quality.passed, "quality distorted by critique: {:?}", out.quality);
+        assert!(
+            out.quality.passed,
+            "quality distorted by critique: {:?}",
+            out.quality
+        );
         assert_eq!(out.quality.status, "verified");
         assert!(out.critique.is_some());
         let critique = out.critique.unwrap();
@@ -6259,7 +6864,10 @@ mod tests {
         assert!(novelty.markdown.contains("baseline coverage"));
 
         // Verify ordering: critique -> novelty -> Sources at the bottom.
-        let idx_crit = out.brief_markdown.find("## Blind Adversarial Critique").unwrap();
+        let idx_crit = out
+            .brief_markdown
+            .find("## Blind Adversarial Critique")
+            .unwrap();
         let idx_nov = out.brief_markdown.find("## Atlas Novelty & Delta").unwrap();
         let idx_src = out.brief_markdown.find("## Sources").unwrap();
         assert!(idx_crit < idx_nov && idx_nov < idx_src);
@@ -6315,7 +6923,9 @@ Summary text [1].
         assert!(ieee.contains("[1] \"FlashAttention-2,\" [Online]. Available: https://arxiv.org/abs/2307.08691v2. [Accessed: 2026-12-20]."));
 
         let (_, _, apa) = execute_cite(&note_path, CitationFormat::Apa).unwrap();
-        assert!(apa.contains("Tokio Docs. (2026). Retrieved 2026-12-20, from https://docs.rs/tokio"));
+        assert!(
+            apa.contains("Tokio Docs. (2026). Retrieved 2026-12-20, from https://docs.rs/tokio")
+        );
 
         let empty_path = dir.join("empty.md");
         fs::write(&empty_path, "# Empty\n\nNo sources section.\n").unwrap();
@@ -6371,11 +6981,17 @@ Summary text [1].
     #[test]
     fn test_route_domain_cad_and_math_buckets() {
         assert_eq!(
-            route_domain("Build123d PETG actuator housing FEA", "mujoco stepper kinematics"),
+            route_domain(
+                "Build123d PETG actuator housing FEA",
+                "mujoco stepper kinematics"
+            ),
             "cad-and-robotics"
         );
         assert_eq!(
-            route_domain("Stochastic queueing theory and Markov models", "monte carlo bayesian"),
+            route_domain(
+                "Stochastic queueing theory and Markov models",
+                "monte carlo bayesian"
+            ),
             "math-and-simulations"
         );
     }
@@ -6693,7 +7309,12 @@ Summary text [1].
             .iter()
             .filter_map(|e| e.get("id").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids.len(), writers * per_writer, "lost concurrent history entries: got {}", ids.len());
+        assert_eq!(
+            ids.len(),
+            writers * per_writer,
+            "lost concurrent history entries: got {}",
+            ids.len()
+        );
     }
 
     #[test]
@@ -6795,7 +7416,10 @@ updated: 2026-12-22
     #[test]
     fn test_build_ground_vault_args_uses_double_dash() {
         let args = build_ground_vault_args("--help", 5);
-        let dd_idx = args.iter().position(|a| a == "--").expect("missing -- separator");
+        let dd_idx = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("missing -- separator");
         assert_eq!(args.get(dd_idx + 1).map(String::as_str), Some("--help"));
         assert!(dd_idx > 0);
     }
@@ -6849,13 +7473,26 @@ updated: 2026-12-22
             "# Body",
         );
         let (fm, _) = parse_frontmatter(&note);
-        assert!(!fm.contains_key("injected_id"), "id injected YAML key:\n{note}");
-        assert!(!fm.contains_key("injected_dom"), "domain injected YAML key:\n{note}");
-        assert!(!fm.contains_key("injected_upd"), "updated injected YAML key:\n{note}");
-        assert!(!fm.contains_key("injected"), "parent_link injected YAML key:\n{note}");
+        assert!(
+            !fm.contains_key("injected_id"),
+            "id injected YAML key:\n{note}"
+        );
+        assert!(
+            !fm.contains_key("injected_dom"),
+            "domain injected YAML key:\n{note}"
+        );
+        assert!(
+            !fm.contains_key("injected_upd"),
+            "updated injected YAML key:\n{note}"
+        );
+        assert!(
+            !fm.contains_key("injected"),
+            "parent_link injected YAML key:\n{note}"
+        );
         let fm_block = note.split("\n---\n").next().unwrap_or("");
         assert!(
-            !fm_block.chars().any(|c| (c != '\n' && c.is_control()) || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')),
+            !fm_block.chars().any(|c| (c != '\n' && c.is_control())
+                || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')),
             "control/unicode linebreak leaked into frontmatter: {fm_block:?}"
         );
 
@@ -6878,8 +7515,14 @@ updated: 2026-12-22
         let md = format_sources_markdown(&sources);
         assert!(!md.contains("javascript:"), "non-http URL emitted: {md}");
         let line1 = md.lines().nth(2).unwrap_or("");
-        assert!(line1.starts_with("[1] ["), "unexpected source line: {line1:?}");
-        assert!(!md.contains('\u{2028}') && !md.contains('\x1b'), "control char leaked: {md:?}");
+        assert!(
+            line1.starts_with("[1] ["),
+            "unexpected source line: {line1:?}"
+        );
+        assert!(
+            !md.contains('\u{2028}') && !md.contains('\x1b'),
+            "control char leaked: {md:?}"
+        );
         assert!(
             !line1.contains(")injected"),
             "raw ')' broke markdown link: {line1:?}"
@@ -6918,20 +7561,39 @@ updated: 2026-12-22
             let link = research.join("escape_link.md");
             std::os::unix::fs::symlink(&secret_outside, &link).unwrap();
             assert!(
-                read_safe_public_novelty_note(&dir, "20-research-and-literature/escape_link.md", None, None).is_none(),
+                read_safe_public_novelty_note(
+                    &dir,
+                    "20-research-and-literature/escape_link.md",
+                    None,
+                    None
+                )
+                .is_none(),
                 "symlink escape must be rejected"
             );
         }
 
         assert!(
-            read_safe_public_novelty_note(&dir, "20-research-and-literature/private.md", None, None).is_none(),
+            read_safe_public_novelty_note(
+                &dir,
+                "20-research-and-literature/private.md",
+                None,
+                None
+            )
+            .is_none(),
             "private: true note must be skipped"
         );
         assert!(
-            read_safe_public_novelty_note(&dir, "20-research-and-literature/../../etc/passwd.md", None, None).is_none(),
+            read_safe_public_novelty_note(
+                &dir,
+                "20-research-and-literature/../../etc/passwd.md",
+                None,
+                None
+            )
+            .is_none(),
             "path traversal must be rejected"
         );
-        let pub_res = read_safe_public_novelty_note(&dir, "20-research-and-literature/public.md", None, None);
+        let pub_res =
+            read_safe_public_novelty_note(&dir, "20-research-and-literature/public.md", None, None);
         assert!(pub_res.is_some(), "public note should be accepted");
 
         let _ = fs::remove_dir_all(&dir);
@@ -7003,7 +7665,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let cfg_file = Config::from_sources(&home, |_| None, &file_defaults);
         assert_eq!(cfg_file.searxng_url, "http://198.51.100.20:8081");
         assert_eq!(cfg_file.offline_wiki_url, "http://198.51.100.20:8090");
-        assert_eq!(cfg_file.wiki_api_url, "http://198.51.100.20:8090/api/search");
+        assert_eq!(
+            cfg_file.wiki_api_url,
+            "http://198.51.100.20:8090/api/search"
+        );
         assert_eq!(
             cfg_file.router_url.as_deref(),
             Some("http://198.51.100.20:11439/v1/chat/completions")
@@ -7107,7 +7772,11 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         })
         .to_string();
         let parsed_ok = parse_critique_response(&all_confirming);
-        assert!(parsed_ok.passed, "all-confirming critique should pass: {:?}", parsed_ok);
+        assert!(
+            parsed_ok.passed,
+            "all-confirming critique should pass: {:?}",
+            parsed_ok
+        );
         assert!(parsed_ok.issues.is_empty());
 
         // Zero-defect prefix with a contrasting defect clause MUST be preserved.
@@ -7136,7 +7805,11 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             summary: "Confirming notes.".into(),
         };
         apply_critique_gate(&mut q, Some(&fp_report));
-        assert!((q.confidence - 0.90).abs() < 1e-9, "unexpected penalty: {}", q.confidence);
+        assert!(
+            (q.confidence - 0.90).abs() < 1e-9,
+            "unexpected penalty: {}",
+            q.confidence
+        );
         assert_eq!(q.status, "verified");
         assert!(q.passed);
     }
@@ -7238,10 +7911,12 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             json!(["sched_ext benchmark", "scx_lavd latency", "linux scheduler"])
                                 .to_string()
                         } else {
-                            "Extracted note: measured latency is 19 ms median with p99 caveat.".to_string()
+                            "Extracted note: measured latency is 19 ms median with p99 caveat."
+                                .to_string()
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/primary/v1/chat/completions") {
                         let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
                         pl.lock().unwrap().push(req_json.clone());
@@ -7255,18 +7930,25 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             .unwrap_or("");
                         let content = if prompt.contains("JSON array") {
                             json!(["Architecture", "Benchmarks"]).to_string()
-                        } else if sys == SYSTEM_PROMPT_CRITIC_REPAIR && prompt.starts_with("[Repair Chapter") {
+                        } else if sys == SYSTEM_PROMPT_CRITIC_REPAIR
+                            && prompt.starts_with("[Repair Chapter")
+                        {
                             make_long_prose(
                                 "Repaired Benchmarks confirm 19 ms median latency and document p99 tail caveats:",
                                 &[2, 3],
                             )
-                        } else if sys == SYSTEM_PROMPT_CRITIC_REPAIR && prompt.starts_with("[Repair Summary]") {
+                        } else if sys == SYSTEM_PROMPT_CRITIC_REPAIR
+                            && prompt.starts_with("[Repair Summary]")
+                        {
                             make_long_prose(
                                 "Repaired Executive Summary confirms 19 ms median latency with p99 caveats:",
                                 &[1, 2, 3],
                             )
                         } else if prompt.starts_with("[Ch 1/") {
-                            make_long_prose("Architecture overview covers BPF dispatch queues:", &[1, 2])
+                            make_long_prose(
+                                "Architecture overview covers BPF dispatch queues:",
+                                &[1, 2],
+                            )
                         } else if prompt.starts_with("[Ch 2/") {
                             make_long_prose(
                                 "Benchmarks mistakenly report 999 ms latency on synthetic load:",
@@ -7279,7 +7961,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             )
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         let results = json!({
                             "results": [
@@ -7288,7 +7971,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                                 {"url": format!("{b}/doc/3"), "title": "Linux sched_ext Scheduler Caveats", "content": "sched_ext p99 tail latency caveat under load"}
                             ]
                         });
-                        write_http_response(&mut stream, "application/json", &results.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &results.to_string())
+                            .await;
                     } else if target.starts_with("/doc/") {
                         let html = format!(
                             "<html><body><article>Source {target}: sched_ext achieves 19 ms median latency with p99 tail caveats.</article></body></html>"
@@ -7337,16 +8021,24 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         .unwrap();
         server.abort();
 
-        assert_eq!(out.quality.status, "verified", "expected verified after chapter repair: {:?}", out.quality);
+        assert_eq!(
+            out.quality.status, "verified",
+            "expected verified after chapter repair: {:?}",
+            out.quality
+        );
         assert!(out.quality.passed);
         assert!(
-            out.note_path.contains("20-research-and-literature/systems-and-hardware/papers/"),
+            out.note_path
+                .contains("20-research-and-literature/systems-and-hardware/papers/"),
             "verified dossier should land in papers/: {}",
             out.note_path
         );
 
         let note_text = fs::read_to_string(&out.note_path).unwrap();
-        assert!(!note_text.contains("999 ms"), "stale chapter claim survived repair");
+        assert!(
+            !note_text.contains("999 ms"),
+            "stale chapter claim survived repair"
+        );
         assert!(note_text.contains("19 ms"));
         assert!(note_text.contains("## Architecture"));
         assert!(note_text.contains("## Benchmarks"));
@@ -7354,15 +8046,23 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
 
         // Verify blind critic ran twice and the second pass saw zero 999 ms claims.
         let c_calls = critic_prompts.lock().unwrap();
-        assert_eq!(c_calls.len(), 2, "expected initial critique + post-repair re-critique");
+        assert_eq!(
+            c_calls.len(),
+            2,
+            "expected initial critique + post-repair re-critique"
+        );
         assert!(c_calls[0].contains("999 ms"));
-        assert!(!c_calls[1].contains("999 ms"), "re-critique still saw un-repaired chapter claim");
+        assert!(
+            !c_calls[1].contains("999 ms"),
+            "re-critique still saw un-repaired chapter claim"
+        );
 
         // Verify primary LLM received at least one chapter repair prompt.
         let p_calls = primary_requests.lock().unwrap();
         assert!(
             p_calls.iter().any(|r| {
-                r.pointer("/messages/0/content").and_then(Value::as_str) == Some(SYSTEM_PROMPT_CRITIC_REPAIR)
+                r.pointer("/messages/0/content").and_then(Value::as_str)
+                    == Some(SYSTEM_PROMPT_CRITIC_REPAIR)
                     && r.pointer("/messages/1/content")
                         .and_then(Value::as_str)
                         .is_some_and(|p| p.starts_with("[Repair Chapter"))
@@ -7427,13 +8127,18 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                         } else if sys == SYSTEM_PROMPT_OUTLINE_ARCHITECT {
                             json!(["Harness Architecture", "Eval Reliability"]).to_string()
                         } else if prompt.contains("search queries") {
-                            json!(["agent harness evals", "pass@k swe-bench", "terminal-bench inspect_ai"])
-                                .to_string()
+                            json!([
+                                "agent harness evals",
+                                "pass@k swe-bench",
+                                "terminal-bench inspect_ai"
+                            ])
+                            .to_string()
                         } else {
                             "Extracted agent harness benchmark note.".to_string()
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/primary/v1/chat/completions") {
                         let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let prompt = req_json
@@ -7449,7 +8154,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             )
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         let results = json!({
                             "results": [
@@ -7458,7 +8164,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                                 {"url": format!("{b}/ev/3"), "title": "SWE-bench Terminal-Bench inspect_ai", "content": "swe-bench terminal-bench inspect_ai agent harness"}
                             ]
                         });
-                        write_http_response(&mut stream, "application/json", &results.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &results.to_string())
+                            .await;
                     } else if target.starts_with("/ev/") {
                         let html = format!(
                             "<html><body><article>Agent harness benchmark paper {target} covering pass@k, SWE-bench, and Terminal-Bench.</article></body></html>"
@@ -7526,7 +8233,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         assert_eq!(homelab_core::validate_l3_frontmatter(&draft_fm), Ok(()));
         assert_eq!(draft_fm.get("layer").map(String::as_str), Some("L3"));
         assert_eq!(draft_fm.get("domain").map(String::as_str), Some("inbox"));
-        assert_eq!(draft_fm.get("status").map(String::as_str), Some("needs_review"));
+        assert_eq!(
+            draft_fm.get("status").map(String::as_str),
+            Some("needs_review")
+        );
         assert_eq!(
             draft_fm.get("parents").map(String::as_str),
             Some("[\"[[00-ATLAS|Atlas]]\"]")
@@ -7572,7 +8282,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let verified_text = fs::read_to_string(&verified_path).unwrap();
         let (v_fm, _) = parse_frontmatter(&verified_text);
         assert_eq!(homelab_core::validate_l3_frontmatter(&v_fm), Ok(()));
-        assert_eq!(v_fm.get("domain").map(String::as_str), Some("agentic-engineering"));
+        assert_eq!(
+            v_fm.get("domain").map(String::as_str),
+            Some("agentic-engineering")
+        );
         assert_eq!(v_fm.get("status").map(String::as_str), Some("verified"));
 
         let _ = fs::remove_dir_all(&vault);
@@ -7600,9 +8313,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             select_chapters_for_repair(&[], &["issue".into()], DEFAULT_MAX_REPAIR_CHAPTERS)
                 .is_empty()
         );
-        assert!(
-            select_chapters_for_repair(&chapters, &[], DEFAULT_MAX_REPAIR_CHAPTERS).is_empty()
-        );
+        assert!(select_chapters_for_repair(&chapters, &[], DEFAULT_MAX_REPAIR_CHAPTERS).is_empty());
         assert!(select_chapters_for_repair(&chapters, &["Missing caveats.".into()], 0).is_empty());
 
         // Citation/numeric/title-targeted issue pins strictly to Chapter 2 (index 1).
@@ -7797,7 +8508,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
 
         let (p_draft, d_draft, parent_draft, st_draft) =
             resolve_dossier_destination(&vault, "agentic-engineering", file_name, "failed");
-        assert_eq!(p_draft, vault.join("00-inbox/research-drafts").join(file_name));
+        assert_eq!(
+            p_draft,
+            vault.join("00-inbox/research-drafts").join(file_name)
+        );
         assert_eq!(d_draft, "inbox");
         assert_eq!(parent_draft, "[[00-ATLAS|Atlas]]");
         assert_eq!(st_draft, "needs_review");
@@ -7819,7 +8533,9 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
 
         // Pre-seed both full file_name draft and bare slug draft; cleanup removes both.
         let exact_draft = vault.join("00-inbox/research-drafts").join(file_name);
-        let bare_draft = vault.join("00-inbox/research-drafts").join(format!("{slug}.md"));
+        let bare_draft = vault
+            .join("00-inbox/research-drafts")
+            .join(format!("{slug}.md"));
         atomic_write(&exact_draft, b"draft1").unwrap();
         atomic_write(&bare_draft, b"draft2").unwrap();
         assert!(exact_draft.is_file() && bare_draft.is_file());
@@ -7869,11 +8585,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         assert_eq!(parsed_inherit.repair_concurrency, 2);
 
         // CLI --repair-concurrency overrides env config and clamps 1..=2.
-        let args_cli_1: Vec<String> = vec![
-            "my topic".into(),
-            "--repair-concurrency".into(),
-            "1".into(),
-        ];
+        let args_cli_1: Vec<String> =
+            vec!["my topic".into(), "--repair-concurrency".into(), "1".into()];
         assert_eq!(
             parse_deep_args(&args_cli_1, &cfg_env_2)
                 .unwrap()
@@ -7882,11 +8595,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             1
         );
 
-        let args_cli_clamp_low: Vec<String> = vec![
-            "my topic".into(),
-            "--repair-concurrency".into(),
-            "0".into(),
-        ];
+        let args_cli_clamp_low: Vec<String> =
+            vec!["my topic".into(), "--repair-concurrency".into(), "0".into()];
         assert_eq!(
             parse_deep_args(&args_cli_clamp_low, &cfg_env_2)
                 .unwrap()
@@ -7895,11 +8605,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             1
         );
 
-        let args_cli_clamp_high: Vec<String> = vec![
-            "my topic".into(),
-            "--repair-concurrency".into(),
-            "8".into(),
-        ];
+        let args_cli_clamp_high: Vec<String> =
+            vec!["my topic".into(), "--repair-concurrency".into(), "8".into()];
         assert_eq!(
             parse_deep_args(&args_cli_clamp_high, &cfg_default)
                 .unwrap()
@@ -7910,18 +8617,23 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
 
         // Missing or non-numeric CLI value fails cleanly.
         assert!(
-            parse_deep_args(&["my topic".into(), "--repair-concurrency".into()], &cfg_default)
-                .is_err()
+            parse_deep_args(
+                &["my topic".into(), "--repair-concurrency".into()],
+                &cfg_default
+            )
+            .is_err()
         );
-        assert!(parse_deep_args(
-            &[
-                "my topic".into(),
-                "--repair-concurrency".into(),
-                "abc".into()
-            ],
-            &cfg_default
-        )
-        .is_err());
+        assert!(
+            parse_deep_args(
+                &[
+                    "my topic".into(),
+                    "--repair-concurrency".into(),
+                    "abc".into()
+                ],
+                &cfg_default
+            )
+            .is_err()
+        );
     }
 
     async fn run_parallel_repair_concurrency_scenario(concurrency: usize) -> (usize, String) {
@@ -7987,7 +8699,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             "Extracted note: latencies are 11 ms, 22 ms, and 33 ms.".to_string()
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/primary/v1/chat/completions") {
                         let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let sys = req_json
@@ -8040,7 +8753,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                             make_long_prose("Summary wrongly repeats 999 ms latency:", &[1, 2, 3])
                         };
                         let resp = json!({"choices": [{"message": {"content": content}}]});
-                        write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
                     } else if target.starts_with("/search") {
                         let results = json!({
                             "results": [
@@ -8112,7 +8826,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
     #[tokio::test]
     async fn test_deep_bounded_parallel_chapter_repair_concurrency_1_and_2() {
         let (max_1, note_1) = run_parallel_repair_concurrency_scenario(1).await;
-        assert_eq!(max_1, 1, "concurrency=1 must never exceed 1 in-flight repair");
+        assert_eq!(
+            max_1, 1,
+            "concurrency=1 must never exceed 1 in-flight repair"
+        );
 
         let (max_2, note_2) = run_parallel_repair_concurrency_scenario(2).await;
         assert_eq!(
@@ -8129,9 +8846,15 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
                 pos_a < pos_b && pos_b < pos_g,
                 "{label}: chapter order not preserved"
             );
-            let ma = note.find("REPAIRED_ALPHA_MARKER").expect("missing alpha repair");
-            let mb = note.find("REPAIRED_BETA_MARKER").expect("missing beta repair");
-            let mg = note.find("REPAIRED_GAMMA_MARKER").expect("missing gamma repair");
+            let ma = note
+                .find("REPAIRED_ALPHA_MARKER")
+                .expect("missing alpha repair");
+            let mb = note
+                .find("REPAIRED_BETA_MARKER")
+                .expect("missing beta repair");
+            let mg = note
+                .find("REPAIRED_GAMMA_MARKER")
+                .expect("missing gamma repair");
             assert!(
                 pos_a < ma && ma < pos_b && pos_b < mb && mb < pos_g && pos_g < mg,
                 "{label}: repaired chapter bodies misaligned with headings"

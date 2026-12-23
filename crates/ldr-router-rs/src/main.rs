@@ -34,8 +34,7 @@ use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use url::form_urlencoded;
 
 const DEFAULT_SEARXNG_CATEGORIES: &str = "general,it";
-const SEARXNG_FALLBACK_ENGINES: &str =
-    "yahoo,wikipedia,hackernews,arch linux wiki,arxiv";
+const SEARXNG_FALLBACK_ENGINES: &str = "yahoo,wikipedia,hackernews,arch linux wiki,arxiv";
 const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
 const MAX_LLM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -179,7 +178,8 @@ fn trim_middle_to_chars(s: &str, target_chars: usize) -> String {
     if head_end >= tail_start {
         return s.to_string();
     }
-    let mut out = String::with_capacity(head_end + CONTEXT_TRIM_MARKER.len() + (s.len() - tail_start));
+    let mut out =
+        String::with_capacity(head_end + CONTEXT_TRIM_MARKER.len() + (s.len() - tail_start));
     out.push_str(&s[..head_end]);
     out.push_str(CONTEXT_TRIM_MARKER);
     out.push_str(&s[tail_start..]);
@@ -201,9 +201,7 @@ pub fn fit_payload_to_context(payload: &mut Value, max_total_chars: usize) {
                         .get("type")
                         .and_then(Value::as_str)
                         .is_none_or(|t| t == "text");
-                    if is_text
-                        && let Some(t) = part.get("text").and_then(Value::as_str)
-                    {
+                    if is_text && let Some(t) = part.get("text").and_then(Value::as_str) {
                         slots.push((mi, Some(pi), t.chars().count()));
                     }
                 }
@@ -263,10 +261,7 @@ fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return s.to_string();
     }
-    let cutoff = s
-        .char_indices()
-        .nth(max_chars)
-        .map_or(s.len(), |(i, _)| i);
+    let cutoff = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     let slice = &s[..cutoff];
     if let Some(pos) = slice.rfind(char::is_whitespace)
         && pos > 0
@@ -357,11 +352,7 @@ pub fn sanitize_searxng_query(raw_q: &str) -> Option<String> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .count();
-    if ascii_alnum < 2 {
-        None
-    } else {
-        Some(cleaned)
-    }
+    if ascii_alnum < 2 { None } else { Some(cleaned) }
 }
 
 pub fn rewrite_query_param(raw_pq: &str, new_q: &str) -> String {
@@ -607,7 +598,10 @@ pub fn is_intermediate_synthesis_request(req_body: &Value) -> bool {
     if msgs.is_empty() {
         return false;
     }
-    let total_chars: usize = msgs.iter().map(|m| extract_msg_text(m).chars().count()).sum();
+    let total_chars: usize = msgs
+        .iter()
+        .map(|m| extract_msg_text(m).chars().count())
+        .sum();
     if total_chars > 26_000 {
         return false;
     }
@@ -703,12 +697,10 @@ fn is_valid_int_list(inner: &str) -> bool {
         return true;
     }
     let parts: Vec<&str> = trimmed.split(',').collect();
-    parts
-        .iter()
-        .all(|p| {
-            let t = p.trim();
-            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
-        })
+    parts.iter().all(|p| {
+        let t = p.trim();
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 pub fn rescue_content_from_reasoning(reasoning: &str) -> String {
@@ -763,7 +755,11 @@ pub fn sanitize_completion_payload(body: &[u8], has_tools: bool) -> (Vec<u8>, bo
             .unwrap_or("")
             .to_string();
 
-        if let Some(c_raw) = msg.get("content").and_then(Value::as_str).map(ToString::to_string) {
+        if let Some(c_raw) = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+        {
             let mut content = c_raw;
             let (s1, t1) = strip_delimited_blocks(&content, "<think>", "</think>");
             let (s2, t2) = strip_delimited_blocks(&s1, "[THINK]", "[/THINK]");
@@ -773,7 +769,10 @@ pub fn sanitize_completion_payload(body: &[u8], has_tools: bool) -> (Vec<u8>, bo
                 all_t.extend(t2);
                 if reasoning.is_empty() && !all_t.is_empty() {
                     reasoning = all_t.join("\n");
-                    msg.insert("reasoning_content".to_string(), Value::String(reasoning.clone()));
+                    msg.insert(
+                        "reasoning_content".to_string(),
+                        Value::String(reasoning.clone()),
+                    );
                 }
                 msg.insert("content".to_string(), Value::String(content.clone()));
                 changed = true;
@@ -798,7 +797,10 @@ pub fn sanitize_completion_payload(body: &[u8], has_tools: bool) -> (Vec<u8>, bo
         }
     }
     if changed {
-        (serde_json::to_vec(&data).unwrap_or_else(|_| body.to_vec()), true)
+        (
+            serde_json::to_vec(&data).unwrap_or_else(|_| body.to_vec()),
+            true,
+        )
     } else {
         (body.to_vec(), false)
     }
@@ -985,7 +987,10 @@ impl Backend {
             "chunks": h.chunks,
         });
         if include_error && let Some(map) = obj.as_object_mut() {
-            map.insert("last_error".to_string(), Value::String(h.last_error.clone()));
+            map.insert(
+                "last_error".to_string(),
+                Value::String(h.last_error.clone()),
+            );
         }
         obj
     }
@@ -1183,9 +1188,7 @@ impl ActivityTracker {
                     let Ok(obj) = serde_json::from_str::<Value>(raw) else {
                         continue;
                     };
-                    let Some(delta) = obj
-                        .pointer("/choices/0/delta")
-                        .and_then(Value::as_object)
+                    let Some(delta) = obj.pointer("/choices/0/delta").and_then(Value::as_object)
                     else {
                         continue;
                     };
@@ -1243,8 +1246,14 @@ impl ActivityTracker {
                 } else {
                     let raw_content = content.unwrap_or(&a.content);
                     (
-                        truncate_utf8(&strip_reasoning_tags(raw_content), MAX_ACTIVITY_CONTENT_BYTES),
-                        truncate_utf8(reasoning.unwrap_or(&a.reasoning), MAX_ACTIVITY_REASONING_BYTES),
+                        truncate_utf8(
+                            &strip_reasoning_tags(raw_content),
+                            MAX_ACTIVITY_CONTENT_BYTES,
+                        ),
+                        truncate_utf8(
+                            reasoning.unwrap_or(&a.reasoning),
+                            MAX_ACTIVITY_REASONING_BYTES,
+                        ),
                     )
                 };
                 let tps = if elapsed_ms > 50.0 {
@@ -1316,7 +1325,10 @@ impl ActivityTracker {
         let (active, recent_llm, recent_searches, total_llm, total_searches) = {
             let g = lock_unpoisoned(&self.inner);
             (
-                g.active_llm.values().map(ActiveLlm::to_json).collect::<Vec<_>>(),
+                g.active_llm
+                    .values()
+                    .map(ActiveLlm::to_json)
+                    .collect::<Vec<_>>(),
                 g.recent_llm.iter().cloned().collect::<Vec<_>>(),
                 g.recent_searches.iter().cloned().collect::<Vec<_>>(),
                 g.total_llm_calls,
@@ -1407,8 +1419,16 @@ where
                         );
                     } else {
                         self.backend.mark_success(ms);
-                        let chunks = self.tracker
-                            .finish_llm(&self.call_id, 200, ms, None, None, None, None, "");
+                        let chunks = self.tracker.finish_llm(
+                            &self.call_id,
+                            200,
+                            ms,
+                            None,
+                            None,
+                            None,
+                            None,
+                            "",
+                        );
                         self.backend.record_stream_completion(chunks as u64);
                     }
                 }
@@ -1500,7 +1520,10 @@ impl AppState {
             "cooldown_remaining_s": rem,
         });
         if include_error && let Some(map) = obj.as_object_mut() {
-            map.insert("last_error".to_string(), Value::String(st.last_error.clone()));
+            map.insert(
+                "last_error".to_string(),
+                Value::String(st.last_error.clone()),
+            );
         }
         obj
     }
@@ -1570,14 +1593,20 @@ where
             .max(1);
         let p_key = get_env("PRIMARY_API_KEY")
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| read_secret_file(&get_env("PRIMARY_API_KEY_FILE").unwrap_or_default()));
+            .unwrap_or_else(|| {
+                read_secret_file(&get_env("PRIMARY_API_KEY_FILE").unwrap_or_default())
+            });
         out.push(Backend {
             name: "mainpc-mistral5".to_string(),
             base_url: p_url,
             model: get_env("PRIMARY_MODEL").unwrap_or_else(|| "mistral-5-nano".to_string()),
             api_key: p_key,
-            timeout_s: get_env("PRIMARY_TIMEOUT_S").and_then(|s| s.parse().ok()).unwrap_or(900),
-            cooldown_s: get_env("PRIMARY_COOLDOWN_S").and_then(|s| s.parse().ok()).unwrap_or(30.0),
+            timeout_s: get_env("PRIMARY_TIMEOUT_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(900),
+            cooldown_s: get_env("PRIMARY_COOLDOWN_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30.0),
             circuit_open_threshold: 3,
             max_retries: 2,
             semaphore: Some(Arc::new(Semaphore::new(p_max))),
@@ -1599,8 +1628,12 @@ where
             base_url: f_url,
             model: get_env("FAST_MODEL").unwrap_or_else(|| "qwen3.5-4b-drafter".to_string()),
             api_key: get_env("FAST_API_KEY").unwrap_or_default(),
-            timeout_s: get_env("FAST_TIMEOUT_S").and_then(|s| s.parse().ok()).unwrap_or(120),
-            cooldown_s: get_env("FAST_COOLDOWN_S").and_then(|s| s.parse().ok()).unwrap_or(20.0),
+            timeout_s: get_env("FAST_TIMEOUT_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120),
+            cooldown_s: get_env("FAST_COOLDOWN_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20.0),
             circuit_open_threshold: 3,
             max_retries: 1,
             semaphore: Some(Arc::new(Semaphore::new(f_max))),
@@ -1622,8 +1655,12 @@ where
             base_url: lp_url,
             model: get_env("LOWPOWER_MODEL").unwrap_or_else(|| "qwen3-1.7b-cpu".to_string()),
             api_key: get_env("LOWPOWER_API_KEY").unwrap_or_default(),
-            timeout_s: get_env("LOWPOWER_TIMEOUT_S").and_then(|s| s.parse().ok()).unwrap_or(300),
-            cooldown_s: get_env("LOWPOWER_COOLDOWN_S").and_then(|s| s.parse().ok()).unwrap_or(30.0),
+            timeout_s: get_env("LOWPOWER_TIMEOUT_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300),
+            cooldown_s: get_env("LOWPOWER_COOLDOWN_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30.0),
             circuit_open_threshold: 3,
             max_retries: 1,
             semaphore: Some(Arc::new(Semaphore::new(lp_max))),
@@ -1646,8 +1683,12 @@ where
             base_url: fb_url,
             model: get_env("FALLBACK_MODEL").unwrap_or_else(|| "gemini-4-helium".to_string()),
             api_key: fb_key,
-            timeout_s: get_env("FALLBACK_TIMEOUT_S").and_then(|s| s.parse().ok()).unwrap_or(180),
-            cooldown_s: get_env("FALLBACK_COOLDOWN_S").and_then(|s| s.parse().ok()).unwrap_or(30.0),
+            timeout_s: get_env("FALLBACK_TIMEOUT_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(180),
+            cooldown_s: get_env("FALLBACK_COOLDOWN_S")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30.0),
             circuit_open_threshold: 3,
             max_retries: 1,
             semaphore: None,
@@ -1708,7 +1749,12 @@ fn ordered_backends<'a>(
     list
 }
 
-fn build_response(status: StatusCode, ctype: &str, body: Bytes, backend_hdr: Option<&str>) -> Response {
+fn build_response(
+    status: StatusCode,
+    ctype: &str,
+    body: Bytes,
+    backend_hdr: Option<&str>,
+) -> Response {
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     if let Ok(v) = HeaderValue::from_str(ctype) {
@@ -1776,7 +1822,8 @@ async fn handle_health(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn handle_models(State(state): State<AppState>) -> Json<Value> {
-    let mut data: Vec<Value> = vec![json!({ "id": "auto", "object": "model", "owned_by": "ldr-router-rs" })];
+    let mut data: Vec<Value> =
+        vec![json!({ "id": "auto", "object": "model", "owned_by": "ldr-router-rs" })];
     for b in &state.backends {
         data.push(json!({ "id": b.model, "object": "model", "owned_by": b.name }));
     }
@@ -1789,8 +1836,10 @@ async fn handle_activity(State(state): State<AppState>) -> Response {
         .snapshot_with_searxng(&state.backends, state.searxng_snapshot())
         .to_string();
     let mut resp = Response::new(Body::from(body));
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -1826,9 +1875,14 @@ async fn handle_activity_stream(State(state): State<AppState>) -> Response {
             }
         }
     });
-    let stream = futures_util::stream::once(async move { Ok::<Event, Infallible>(snap) }).chain(updates);
+    let stream =
+        futures_util::stream::once(async move { Ok::<Event, Infallible>(snap) }).chain(updates);
     let mut resp = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ka"))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ka"),
+        )
         .into_response();
     resp.headers_mut()
         .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
@@ -1947,7 +2001,10 @@ async fn handle_chat_completions(
         .get("x-router-private")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let stream_req = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stream_req = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let has_tools = payload
         .get("tools")
         .and_then(Value::as_array)
@@ -1987,7 +2044,13 @@ async fn handle_chat_completions(
     let mut errs = Vec::new();
 
     for b in candidates {
-        if !b.is_available(Instant::now()) && !(!b.is_hard_blocked() && state.backends.iter().all(|x| !x.is_available(Instant::now()))) {
+        if !b.is_available(Instant::now())
+            && !(!b.is_hard_blocked()
+                && state
+                    .backends
+                    .iter()
+                    .all(|x| !x.is_available(Instant::now())))
+        {
             continue;
         }
         if !probe_local_backend(&state.client, b).await {
@@ -2023,7 +2086,10 @@ async fn handle_chat_completions(
         if !is_private {
             if fast {
                 clamp_fast_scout_limits(&mut out_payload, 512);
-                inject_role_system_prompt(&mut out_payload, homelab_core::SYSTEM_PROMPT_SCOUT_PLANNER);
+                inject_role_system_prompt(
+                    &mut out_payload,
+                    homelab_core::SYSTEM_PROMPT_SCOUT_PLANNER,
+                );
             } else if inter_synth {
                 if b.name == "mainpc-2060-qwen35" {
                     clamp_fast_scout_limits(&mut out_payload, 2048);
@@ -2076,7 +2142,9 @@ async fn handle_chat_completions(
                         .to_string();
 
                     // Pass through client 4xx (except auth/billing/timeout/429) without tripping breaker.
-                    if (400..500).contains(&status) && !matches!(status, 401 | 402 | 403 | 408 | 429) {
+                    if (400..500).contains(&status)
+                        && !matches!(status, 401 | 402 | 403 | 408 | 429)
+                    {
                         let bytes = match read_body_capped(resp, MAX_ERROR_BODY_BYTES).await {
                             Ok(b) => b,
                             Err(_) => format_upstream_error_json("upstream error body read failed"),
@@ -2108,9 +2176,9 @@ async fn handle_chat_completions(
                     }
 
                     // Register active_llm only after upstream accepts with 2xx headers.
-                    state
-                        .activity
-                        .start_llm(&call_id, &b.name, &b.model, stream_req, &preview, msg_count, is_private);
+                    state.activity.start_llm(
+                        &call_id, &b.name, &b.model, stream_req, &preview, msg_count, is_private,
+                    );
 
                     if stream_req {
                         let guarded = GuardedLlmStream {
@@ -2131,10 +2199,9 @@ async fn handle_chat_completions(
                             header::CONTENT_TYPE,
                             HeaderValue::from_static("text/event-stream; charset=utf-8"),
                         );
-                        resp_out.headers_mut().insert(
-                            "X-Accel-Buffering",
-                            HeaderValue::from_static("no"),
-                        );
+                        resp_out
+                            .headers_mut()
+                            .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
                         if let Ok(v) = HeaderValue::from_str(&b.name) {
                             resp_out.headers_mut().insert("X-Router-Backend", v);
                         }
@@ -2181,7 +2248,10 @@ async fn handle_chat_completions(
                                 .activity
                                 .finish_llm(&call_id, 502, ms, None, None, None, None, es);
                             if attempt < b.max_retries {
-                                tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                                tokio::time::sleep(Duration::from_millis(
+                                    300 * (attempt as u64 + 1),
+                                ))
+                                .await;
                                 continue;
                             }
                             b.mark_failure(es, Some(502), Instant::now());
@@ -2370,7 +2440,9 @@ async fn handle_searxng_proxy(
                     "number_of_results": 0,
                     "results": [],
                 }))
-                .unwrap_or_else(|_| b"{\"query\":\"\",\"number_of_results\":0,\"results\":[]}".to_vec());
+                .unwrap_or_else(|_| {
+                    b"{\"query\":\"\",\"number_of_results\":0,\"results\":[]}".to_vec()
+                });
                 return build_response(
                     StatusCode::OK,
                     "application/json",
@@ -2509,8 +2581,9 @@ async fn handle_searxng_proxy(
                 {
                     last_status = 502;
                     last_ctype = "application/json".to_string();
-                    last_body =
-                        Bytes::from_static(br#"{"error":"SearXNG upstream response exceeded size limit"}"#);
+                    last_body = Bytes::from_static(
+                        br#"{"error":"SearXNG upstream response exceeded size limit"}"#,
+                    );
                     fail_msg = "upstream response exceeded 2 MiB limit".to_string();
                     break;
                 }
@@ -2756,7 +2829,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    args.into_iter().skip(1).any(|a| a.as_ref() == "--healthcheck")
+    args.into_iter()
+        .skip(1)
+        .any(|a| a.as_ref() == "--healthcheck")
 }
 
 fn router_port_from_env() -> u16 {
@@ -2768,13 +2843,12 @@ fn router_port_from_env() -> u16 {
 
 fn run_healthcheck(port: u16, timeout: Duration) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("connect error: {e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect error: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush())
@@ -2815,7 +2889,10 @@ fn main() {
 async fn run_server() {
     let host = env::var("ROUTER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port = router_port_from_env();
-    let sx_port: u16 = env::var("SEARXNG_PROXY_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8081);
+    let sx_port: u16 = env::var("SEARXNG_PROXY_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8081);
     let sx_url = env::var("SEARXNG_UPSTREAM_URL")
         .unwrap_or_else(|_| "http://searxng:8080".to_string())
         .trim_end_matches('/')
@@ -2885,9 +2962,15 @@ async fn run_server() {
     }
 
     let addr_main: SocketAddr = format!("{host}:{port}").parse().expect("ROUTER_PORT addr");
-    let addr_sx: SocketAddr = format!("{host}:{sx_port}").parse().expect("SEARXNG_PROXY_PORT addr");
-    let l_main = tokio::net::TcpListener::bind(addr_main).await.expect("bind router");
-    let l_sx = tokio::net::TcpListener::bind(addr_sx).await.expect("bind searxng proxy");
+    let addr_sx: SocketAddr = format!("{host}:{sx_port}")
+        .parse()
+        .expect("SEARXNG_PROXY_PORT addr");
+    let l_main = tokio::net::TcpListener::bind(addr_main)
+        .await
+        .expect("bind router");
+    let l_sx = tokio::net::TcpListener::bind(addr_sx)
+        .await
+        .expect("bind searxng proxy");
 
     let auth_mode = if state
         .router_api_key
@@ -2895,7 +2978,11 @@ async fn run_server() {
         .unwrap_or_else(|e| e.into_inner())
         .is_empty()
     {
-        if state.allow_unauth { "off" } else { "fail-closed" }
+        if state.allow_unauth {
+            "off"
+        } else {
+            "fail-closed"
+        }
     } else {
         "bearer"
     };
@@ -2904,7 +2991,8 @@ async fn run_server() {
         state.backends.len()
     );
 
-    let r1 = axum::serve(l_main, router_app(state.clone())).with_graceful_shutdown(shutdown_signal());
+    let r1 =
+        axum::serve(l_main, router_app(state.clone())).with_graceful_shutdown(shutdown_signal());
     let r2 = axum::serve(l_sx, searxng_app(state)).with_graceful_shutdown(shutdown_signal());
     let _ = tokio::join!(r1, r2);
 }
@@ -2915,10 +3003,16 @@ mod tests {
 
     #[test]
     fn test_enrich_search_path() {
-        let e = enrich_search_path("/search?q=marlin+cuda&format=json", DEFAULT_SEARXNG_CATEGORIES);
+        let e = enrich_search_path(
+            "/search?q=marlin+cuda&format=json",
+            DEFAULT_SEARXNG_CATEGORIES,
+        );
         assert!(e.contains("categories=general%2Cit"));
         assert!(e.contains("q=marlin+cuda"));
-        let g = enrich_search_path("/search?q=foo&categories=general", DEFAULT_SEARXNG_CATEGORIES);
+        let g = enrich_search_path(
+            "/search?q=foo&categories=general",
+            DEFAULT_SEARXNG_CATEGORIES,
+        );
         assert!(g.contains("categories=general%2Cit"));
         assert_eq!(g.matches("categories=").count(), 1);
         let sci = "/search?q=foo&categories=science";
@@ -2927,7 +3021,10 @@ mod tests {
         assert_eq!(enrich_search_path(gs, DEFAULT_SEARXNG_CATEGORIES), gs);
         let ex = "/search?q=foo&engines=arxiv";
         assert_eq!(enrich_search_path(ex, DEFAULT_SEARXNG_CATEGORIES), ex);
-        assert_eq!(enrich_search_path("/health", DEFAULT_SEARXNG_CATEGORIES), "/health");
+        assert_eq!(
+            enrich_search_path("/health", DEFAULT_SEARXNG_CATEGORIES),
+            "/health"
+        );
     }
 
     #[test]
@@ -3006,8 +3103,14 @@ mod tests {
     fn test_rescue_strict_int_list_and_nested_brackets() {
         assert_eq!(rescue_content_from_reasoning("Pick [0, 2]"), "[0, 2]");
         assert_eq!(rescue_content_from_reasoning("Empty []"), "[]");
-        assert_eq!(rescue_content_from_reasoning("Bad [,] and [0, ]"), "Bad [,] and [0, ]");
-        assert_eq!(rescue_content_from_reasoning("[note: see [1, 3]]"), "[1, 3]");
+        assert_eq!(
+            rescue_content_from_reasoning("Bad [,] and [0, ]"),
+            "Bad [,] and [0, ]"
+        );
+        assert_eq!(
+            rescue_content_from_reasoning("[note: see [1, 3]]"),
+            "[1, 3]"
+        );
     }
 
     #[test]
@@ -3093,7 +3196,15 @@ mod tests {
     async fn test_private_chat_redacts_activity_and_sse_tokens() {
         let tracker = ActivityTracker::new();
         let mut rx = tracker.tx.subscribe();
-        tracker.start_llm("priv1", "mainpc-2060-qwen35", "m1", true, "Interactive Chat (private)", 2, true);
+        tracker.start_llm(
+            "priv1",
+            "mainpc-2060-qwen35",
+            "m1",
+            true,
+            "Interactive Chat (private)",
+            2,
+            true,
+        );
         tracker.append_sse_chunk(
             "priv1",
             b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"SECRET_THINK\",\"content\":\"SECRET_CANARY\"}}]}\n\n",
@@ -3116,7 +3227,10 @@ mod tests {
         assert!(!snap.contains("SECRET_THINK"));
 
         while let Ok(msg) = rx.try_recv() {
-            assert_ne!(msg.event, "token", "private chat must not emit token SSE events");
+            assert_ne!(
+                msg.event, "token",
+                "private chat must not emit token SSE events"
+            );
             assert!(!msg.data.contains("SECRET_CANARY"));
             assert!(!msg.data.contains("SECRET_THINK"));
         }
@@ -3158,8 +3272,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let text = String::from_utf8_lossy(&chunk);
-        assert!(text.contains("retry: 3000"), "missing retry: 3000 in {text}");
-        assert!(text.contains("event: snapshot"), "missing snapshot event in {text}");
+        assert!(
+            text.contains("retry: 3000"),
+            "missing retry: 3000 in {text}"
+        );
+        assert!(
+            text.contains("event: snapshot"),
+            "missing snapshot event in {text}"
+        );
     }
 
     #[tokio::test]
@@ -3246,7 +3366,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
-        assert_eq!(resp.headers().get("X-Router-Backend").unwrap(), "cloud-fallback");
+        assert_eq!(
+            resp.headers().get("X-Router-Backend").unwrap(),
+            "cloud-fallback"
+        );
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], "hello");
 
@@ -3270,9 +3393,19 @@ mod tests {
                     None,
                 )
             } else if q.contains("rate429") {
-                build_response(StatusCode::TOO_MANY_REQUESTS, "application/json", Bytes::from_static(br#"{}"#), None)
+                build_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "application/json",
+                    Bytes::from_static(br#"{}"#),
+                    None,
+                )
             } else {
-                build_response(StatusCode::OK, "application/json", Bytes::from_static(br#"{"results":[]}"#), None)
+                build_response(
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(br#"{"results":[]}"#),
+                    None,
+                )
             }
         }
         let l_sx = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3303,7 +3436,9 @@ mod tests {
         let c = reqwest::Client::new();
         // Empty triggers immediate fallback on attempt 1
         let r1: Value = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=emptytest&format=json"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=emptytest&format=json"
+            ))
             .bearer_auth("fallback-test-key")
             .send()
             .await
@@ -3314,7 +3449,9 @@ mod tests {
         assert_eq!(r1["results"].as_array().unwrap().len(), 1);
         // 429 triggers immediate fallback on attempt 1
         let r2: Value = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=rate429&format=json"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=rate429&format=json"
+            ))
             .bearer_auth("fallback-test-key")
             .send()
             .await
@@ -3377,19 +3514,41 @@ mod tests {
 
         let c = reqwest::Client::new();
         // Health probe stays unauthenticated
-        let r_health = c.get(format!("http://127.0.0.1:{p_rt}/health")).send().await.unwrap();
+        let r_health = c
+            .get(format!("http://127.0.0.1:{p_rt}/health"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r_health.status(), 200, "expected 200 for unauth /health");
         // Protected routes reject missing / wrong / malformed Authorization
-        for path in ["/v1/models", "/models", "/cookies", "/activity", "/activity/stream"] {
-            let r_miss = c.get(format!("http://127.0.0.1:{p_rt}{path}")).send().await.unwrap();
-            assert_eq!(r_miss.status(), 401, "expected 401 for missing token on {path}");
+        for path in [
+            "/v1/models",
+            "/models",
+            "/cookies",
+            "/activity",
+            "/activity/stream",
+        ] {
+            let r_miss = c
+                .get(format!("http://127.0.0.1:{p_rt}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_miss.status(),
+                401,
+                "expected 401 for missing token on {path}"
+            );
             let r_wrong = c
                 .get(format!("http://127.0.0.1:{p_rt}{path}"))
                 .bearer_auth("wrong-key")
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(r_wrong.status(), 401, "expected 401 for wrong token on {path}");
+            assert_eq!(
+                r_wrong.status(),
+                401,
+                "expected 401 for wrong token on {path}"
+            );
             let r_ok = c
                 .get(format!("http://127.0.0.1:{p_rt}{path}"))
                 .bearer_auth("test-key-abcdef")
@@ -3407,7 +3566,11 @@ mod tests {
             .unwrap();
         assert_eq!(r_chat.status(), 401);
         // Malformed scheme / extra suffix must be rejected
-        for bad_hdr in ["Basic test-key-abcdef", "bearer test-key-abcdef", "Bearer test-key-abcdef extra"] {
+        for bad_hdr in [
+            "Basic test-key-abcdef",
+            "bearer test-key-abcdef",
+            "Bearer test-key-abcdef extra",
+        ] {
             let r_bad = c
                 .get(format!("http://127.0.0.1:{p_rt}/v1/models"))
                 .header(header::AUTHORIZATION, bad_hdr)
@@ -3454,15 +3617,27 @@ mod tests {
         let path_str = path.to_str().unwrap();
 
         fs::write(&path, "  rotated-secret-1\n").unwrap();
-        assert!(reload_router_key_from_path(&lock, path_str, Some("env-fallback")));
+        assert!(reload_router_key_from_path(
+            &lock,
+            path_str,
+            Some("env-fallback")
+        ));
         assert_eq!(*lock.read().unwrap(), "rotated-secret-1");
 
         // Unchanged reload returns false
-        assert!(!reload_router_key_from_path(&lock, path_str, Some("env-fallback")));
+        assert!(!reload_router_key_from_path(
+            &lock,
+            path_str,
+            Some("env-fallback")
+        ));
 
         // Missing file falls back to fallback_env
         fs::remove_file(&path).unwrap();
-        assert!(reload_router_key_from_path(&lock, path_str, Some("env-fallback")));
+        assert!(reload_router_key_from_path(
+            &lock,
+            path_str,
+            Some("env-fallback")
+        ));
         assert_eq!(*lock.read().unwrap(), "env-fallback");
 
         // Missing file with no fallback clears key
@@ -3558,7 +3733,10 @@ mod tests {
             ]
         });
         fit_payload_to_context(&mut payload, 1_000);
-        assert_eq!(payload["messages"][0]["content"], "Short system instruction.");
+        assert_eq!(
+            payload["messages"][0]["content"],
+            "Short system instruction."
+        );
         let trimmed = payload["messages"][1]["content"].as_str().unwrap();
         assert!(trimmed.starts_with(head));
         assert!(trimmed.ends_with(tail));
@@ -3588,8 +3766,12 @@ mod tests {
             }]
         });
         fit_payload_to_context(&mut arr_payload, 900);
-        let p0 = arr_payload["messages"][0]["content"][0]["text"].as_str().unwrap();
-        let p1 = arr_payload["messages"][0]["content"][1]["text"].as_str().unwrap();
+        let p0 = arr_payload["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let p1 = arr_payload["messages"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap();
         assert_eq!(p0, "keep");
         assert!(p1.starts_with("START-"));
         assert!(p1.ends_with("END"));
@@ -3599,8 +3781,14 @@ mod tests {
 
     #[test]
     fn test_sanitize_searxng_query_extracts_meta_prompt_and_drops_stubs() {
-        for stub in ["", "   ", "None", "n/a", "NA", "null", "true", "false", "unknown", "1", "2", "a"] {
-            assert_eq!(sanitize_searxng_query(stub), None, "expected stub drop for {stub:?}");
+        for stub in [
+            "", "   ", "None", "n/a", "NA", "null", "true", "false", "unknown", "1", "2", "a",
+        ] {
+            assert_eq!(
+                sanitize_searxng_query(stub),
+                None,
+                "expected stub drop for {stub:?}"
+            );
         }
 
         assert_eq!(
@@ -3619,7 +3807,10 @@ mod tests {
         assert!(!cleaned.contains("Final synthesis failed"));
         assert!(cleaned.chars().count() <= 180);
 
-        let long_raw = (0..60).map(|i| format!("token{i}")).collect::<Vec<_>>().join(" ");
+        let long_raw = (0..60)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let trunc = sanitize_searxng_query(&long_raw).expect("expected truncated query");
         assert!(trunc.chars().count() <= 180);
 
@@ -3651,7 +3842,11 @@ mod tests {
             .unwrap(),
         );
 
-        let out = filter_and_dedup_searxng_results("cuda marlin kernel", "application/json; charset=utf-8", body.clone());
+        let out = filter_and_dedup_searxng_results(
+            "cuda marlin kernel",
+            "application/json; charset=utf-8",
+            body.clone(),
+        );
         let parsed: Value = serde_json::from_slice(&out).unwrap();
         let results = parsed["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
@@ -3660,7 +3855,11 @@ mod tests {
         assert_eq!(results[1]["title"], "Good Docs");
 
         // Astronomy query preserves ESA and astro-ph/gr-qc results.
-        let astro_out = filter_and_dedup_searxng_results("LIGO gravitational telescope", "application/json", body);
+        let astro_out = filter_and_dedup_searxng_results(
+            "LIGO gravitational telescope",
+            "application/json",
+            body,
+        );
         let astro_parsed: Value = serde_json::from_slice(&astro_out).unwrap();
         assert_eq!(astro_parsed["results"].as_array().unwrap().len(), 4);
 
@@ -3738,7 +3937,10 @@ mod tests {
         let c1 = sanitize_searxng_query(q1).expect("expected cleaned query");
         assert!(c1.contains("R740 LLM Routing"), "got: {c1}");
         assert!(c1.contains("Core Benchmarks"), "got: {c1}");
-        assert!(!c1.to_ascii_lowercase().contains("create comprehensive content"));
+        assert!(
+            !c1.to_ascii_lowercase()
+                .contains("create comprehensive content")
+        );
 
         let q2 = "Research practical power delivery limits and continuous 80 percent NEC derating rules for dual GPU basement homelab racks with UPS backup";
         assert!(q2.chars().count() > 110);
@@ -3757,7 +3959,9 @@ mod tests {
             json!({"title": "OADOI Sub", "url": "https://api.oadoi.org/v2/10.1000/xyz"}),
         ];
         for i in 0..75 {
-            arr.push(json!({"title": format!("Item {i}"), "url": format!("https://example.org/p/{i}")}));
+            arr.push(
+                json!({"title": format!("Item {i}"), "url": format!("https://example.org/p/{i}")}),
+            );
         }
         let body = Bytes::from(
             serde_json::to_vec(&json!({
@@ -3866,8 +4070,15 @@ mod tests {
         assert_eq!(snap["cache_hits"], 1);
 
         let activity_inner = lock_unpoisoned(&state.activity.inner);
-        let latest = activity_inner.recent_searches.front().expect("search record");
-        assert!(latest.engines.ends_with("(cache)"), "got engines={}", latest.engines);
+        let latest = activity_inner
+            .recent_searches
+            .front()
+            .expect("search record");
+        assert!(
+            latest.engines.ends_with("(cache)"),
+            "got engines={}",
+            latest.engines
+        );
         assert_eq!(latest.query, "cache test query");
     }
 
@@ -3880,7 +4091,10 @@ mod tests {
         let msgs = no_sys["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[0]["content"], homelab_core::SYSTEM_PROMPT_SCOUT_PLANNER);
+        assert_eq!(
+            msgs[0]["content"],
+            homelab_core::SYSTEM_PROMPT_SCOUT_PLANNER
+        );
         assert_eq!(msgs[1]["role"], "user");
 
         let mut has_sys = json!({
@@ -3911,7 +4125,10 @@ mod tests {
         let p_up = l_up.local_addr().unwrap().port();
         tokio::spawn(async move {
             let app = Router::new()
-                .route("/v1/models", get(|| async { Json(json!({ "object": "list", "data": [] })) }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({ "object": "list", "data": [] })) }),
+                )
                 .route(
                     "/v1/chat/completions",
                     post(move |Json(body): Json<Value>| {
@@ -3973,8 +4190,15 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let sent = lock_unpoisoned(&captured).clone().expect("upstream body");
-        assert_eq!(sent["messages"].as_array().unwrap().len(), 1, "system prompt must not be injected on private chat");
-        assert_eq!(sent["max_tokens"], 4096, "private chat max_tokens must not be clamped");
+        assert_eq!(
+            sent["messages"].as_array().unwrap().len(),
+            1,
+            "system prompt must not be injected on private chat"
+        );
+        assert_eq!(
+            sent["max_tokens"], 4096,
+            "private chat max_tokens must not be clamped"
+        );
     }
 
     #[tokio::test]
@@ -4000,8 +4224,16 @@ mod tests {
 
         let c = reqwest::Client::new();
         for path in ["/activity", "/activity/stream"] {
-            let r_unauth = c.get(format!("http://127.0.0.1:{p_rt}{path}")).send().await.unwrap();
-            assert_eq!(r_unauth.status(), 401, "expected 401 without token on {path}");
+            let r_unauth = c
+                .get(format!("http://127.0.0.1:{p_rt}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_unauth.status(),
+                401,
+                "expected 401 without token on {path}"
+            );
             let r_ok = c
                 .get(format!("http://127.0.0.1:{p_rt}{path}"))
                 .bearer_auth("test-key-abcdef")
@@ -4039,7 +4271,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(r.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::UNAUTHORIZED),
+            matches!(
+                r.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::UNAUTHORIZED
+            ),
             "expected 503 or 401 on empty key, got {}",
             r.status()
         );
@@ -4130,7 +4365,11 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), 200);
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 4, "distinct pageno/time_range/format must not collide in cache");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "distinct pageno/time_range/format must not collide in cache"
+        );
     }
 
     #[tokio::test]
@@ -4141,7 +4380,10 @@ mod tests {
         let p_up = l_up.local_addr().unwrap().port();
         tokio::spawn(async move {
             let app = Router::new()
-                .route("/v1/models", get(|| async { Json(json!({ "object": "list", "data": [] })) }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({ "object": "list", "data": [] })) }),
+                )
                 .route(
                     "/v1/chat/completions",
                     post(move || {
@@ -4195,7 +4437,11 @@ mod tests {
         );
         assert_eq!(r1.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r2.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "queued waiter must skip backend after 429 tripped cooldown");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "queued waiter must skip backend after 429 tripped cooldown"
+        );
     }
 
     #[test]
@@ -4264,7 +4510,9 @@ mod tests {
         let c = reqwest::Client::new();
         // 1. Unauthenticated requests must return 401.
         let r_unauth_search = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=authcheck&format=json"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=authcheck&format=json"
+            ))
             .send()
             .await
             .unwrap();
@@ -4312,32 +4560,48 @@ mod tests {
             .unwrap();
         assert_eq!(r_json.status(), StatusCode::OK);
         assert_eq!(
-            r_json.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            r_json
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
         let seen_pq = lock_unpoisoned(&last_upstream_pq).clone();
-        assert!(!seen_pq.contains("evil="), "unhashed param leaked upstream: {seen_pq}");
+        assert!(
+            !seen_pq.contains("evil="),
+            "unhashed param leaked upstream: {seen_pq}"
+        );
 
         // 4. Non-JSON response must carry nosniff + sandbox CSP.
         let r_html = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=htmltest&format=html"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=htmltest&format=html"
+            ))
             .bearer_auth("secret-sx-key")
             .send()
             .await
             .unwrap();
         assert_eq!(r_html.status(), StatusCode::OK);
         assert_eq!(
-            r_html.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            r_html
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
         assert_eq!(
-            r_html.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            r_html
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
             Some("default-src 'none'; sandbox")
         );
 
         // 5. Oversized upstream response (> 2 MiB) must be rejected/capped.
         let r_big = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=oversized&format=json"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=oversized&format=json"
+            ))
             .bearer_auth("secret-sx-key")
             .send()
             .await
@@ -4355,18 +4619,10 @@ mod tests {
     async fn test_health_and_private_failures_omit_upstream_error_bodies() {
         let llm_stub = Router::new().route(
             "/v1/chat/completions",
-            post(|| async {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "sentinel-private-detail",
-                )
-            }),
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "sentinel-private-detail") }),
         );
         let sx_stub = Router::new().fallback(get(|| async {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "sx-sentinel-detail",
-            )
+            (StatusCode::INTERNAL_SERVER_ERROR, "sx-sentinel-detail")
         }));
         let l_llm = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_llm = l_llm.local_addr().unwrap().port();
@@ -4435,23 +4691,36 @@ mod tests {
         // Trip SearXNG circuit breaker with 5 failing requests, then hit circuit-open response.
         for _ in 0..5 {
             let _ = c
-                .get(format!("http://127.0.0.1:{p_px}/search?q=failtest&format=json"))
+                .get(format!(
+                    "http://127.0.0.1:{p_px}/search?q=failtest&format=json"
+                ))
                 .bearer_auth("secret-rt23")
                 .send()
                 .await
                 .unwrap();
         }
         let r_open = c
-            .get(format!("http://127.0.0.1:{p_px}/search?q=failopen&format=json"))
+            .get(format!(
+                "http://127.0.0.1:{p_px}/search?q=failopen&format=json"
+            ))
             .bearer_auth("secret-rt23")
             .send()
             .await
             .unwrap();
         assert_eq!(r_open.status(), StatusCode::SERVICE_UNAVAILABLE);
         let open_body = r_open.text().await.unwrap();
-        assert!(!open_body.contains("sx-sentinel-detail"), "circuit-open leaked detail: {open_body}");
-        assert!(!open_body.contains("last_error"), "circuit-open leaked last_error: {open_body}");
-        assert!(!open_body.contains(&sx_url), "circuit-open leaked upstream url: {open_body}");
+        assert!(
+            !open_body.contains("sx-sentinel-detail"),
+            "circuit-open leaked detail: {open_body}"
+        );
+        assert!(
+            !open_body.contains("last_error"),
+            "circuit-open leaked last_error: {open_body}"
+        );
+        assert!(
+            !open_body.contains(&sx_url),
+            "circuit-open leaked upstream url: {open_body}"
+        );
 
         // Unauthenticated /health must omit last_error, upstream_url, and raw upstream details.
         let health_body = c
@@ -4462,12 +4731,30 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(!health_body.contains("sentinel-private-detail"), "/health leaked private detail: {health_body}");
-        assert!(!health_body.contains("sx-sentinel-detail"), "/health leaked sx detail: {health_body}");
-        assert!(!health_body.contains("last_error"), "/health exposed last_error: {health_body}");
-        assert!(!health_body.contains("upstream_url"), "/health exposed upstream_url: {health_body}");
-        assert!(!health_body.contains(&sx_url), "/health leaked searxng url: {health_body}");
-        assert!(!health_body.contains(&llm_url), "/health leaked llm url: {health_body}");
+        assert!(
+            !health_body.contains("sentinel-private-detail"),
+            "/health leaked private detail: {health_body}"
+        );
+        assert!(
+            !health_body.contains("sx-sentinel-detail"),
+            "/health leaked sx detail: {health_body}"
+        );
+        assert!(
+            !health_body.contains("last_error"),
+            "/health exposed last_error: {health_body}"
+        );
+        assert!(
+            !health_body.contains("upstream_url"),
+            "/health exposed upstream_url: {health_body}"
+        );
+        assert!(
+            !health_body.contains(&sx_url),
+            "/health leaked searxng url: {health_body}"
+        );
+        assert!(
+            !health_body.contains(&llm_url),
+            "/health leaked llm url: {health_body}"
+        );
 
         // Authenticated /activity must also omit sentinel-private-detail and internal upstream_url.
         let activity_body = c
@@ -4479,11 +4766,26 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(!activity_body.contains("sentinel-private-detail"), "/activity leaked private detail: {activity_body}");
-        assert!(!activity_body.contains("sx-sentinel-detail"), "/activity leaked sx detail: {activity_body}");
-        assert!(!activity_body.contains("upstream_url"), "/activity exposed upstream_url: {activity_body}");
-        assert!(!activity_body.contains(&sx_url), "/activity leaked searxng url: {activity_body}");
-        assert!(!activity_body.contains(&llm_url), "/activity leaked llm url: {activity_body}");
+        assert!(
+            !activity_body.contains("sentinel-private-detail"),
+            "/activity leaked private detail: {activity_body}"
+        );
+        assert!(
+            !activity_body.contains("sx-sentinel-detail"),
+            "/activity leaked sx detail: {activity_body}"
+        );
+        assert!(
+            !activity_body.contains("upstream_url"),
+            "/activity exposed upstream_url: {activity_body}"
+        );
+        assert!(
+            !activity_body.contains(&sx_url),
+            "/activity leaked searxng url: {activity_body}"
+        );
+        assert!(
+            !activity_body.contains(&llm_url),
+            "/activity leaked llm url: {activity_body}"
+        );
     }
 
     #[tokio::test]
@@ -4572,15 +4874,24 @@ mod tests {
     #[tokio::test]
     async fn test_healthcheck_200_500_refused_and_timeout() {
         // 1. 200 OK -> Ok(())
-        let ok_app = Router::new().route("/health", get(|| async { (StatusCode::OK, r#"{"status":"ok"}"#) }));
+        let ok_app = Router::new().route(
+            "/health",
+            get(|| async { (StatusCode::OK, r#"{"status":"ok"}"#) }),
+        );
         let l_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_ok = l_ok.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(l_ok, ok_app).await.unwrap(); });
+        tokio::spawn(async move {
+            axum::serve(l_ok, ok_app).await.unwrap();
+        });
 
-        let res_ok = tokio::task::spawn_blocking(move || run_healthcheck(p_ok, Duration::from_secs(2)))
-            .await
-            .unwrap();
-        assert!(res_ok.is_ok(), "expected 200 healthcheck Ok, got: {res_ok:?}");
+        let res_ok =
+            tokio::task::spawn_blocking(move || run_healthcheck(p_ok, Duration::from_secs(2)))
+                .await
+                .unwrap();
+        assert!(
+            res_ok.is_ok(),
+            "expected 200 healthcheck Ok, got: {res_ok:?}"
+        );
 
         // 2. 500 Internal Server Error -> Err
         let err_app = Router::new().route(
@@ -4589,20 +4900,24 @@ mod tests {
         );
         let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_err = l_err.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(l_err, err_app).await.unwrap(); });
+        tokio::spawn(async move {
+            axum::serve(l_err, err_app).await.unwrap();
+        });
 
-        let res_500 = tokio::task::spawn_blocking(move || run_healthcheck(p_err, Duration::from_secs(2)))
-            .await
-            .unwrap();
+        let res_500 =
+            tokio::task::spawn_blocking(move || run_healthcheck(p_err, Duration::from_secs(2)))
+                .await
+                .unwrap();
         assert!(res_500.is_err(), "expected 500 healthcheck Err");
 
         // 3. Connection refused -> Err
         let l_closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_closed = l_closed.local_addr().unwrap().port();
         drop(l_closed);
-        let res_refused = tokio::task::spawn_blocking(move || run_healthcheck(p_closed, Duration::from_secs(1)))
-            .await
-            .unwrap();
+        let res_refused =
+            tokio::task::spawn_blocking(move || run_healthcheck(p_closed, Duration::from_secs(1)))
+                .await
+                .unwrap();
         assert!(res_refused.is_err(), "expected refused healthcheck Err");
 
         // 4. Slow server exceeding timeout -> Err
@@ -4615,11 +4930,15 @@ mod tests {
         );
         let l_slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_slow = l_slow.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(l_slow, slow_app).await.unwrap(); });
+        tokio::spawn(async move {
+            axum::serve(l_slow, slow_app).await.unwrap();
+        });
 
-        let res_slow = tokio::task::spawn_blocking(move || run_healthcheck(p_slow, Duration::from_millis(150)))
-            .await
-            .unwrap();
+        let res_slow = tokio::task::spawn_blocking(move || {
+            run_healthcheck(p_slow, Duration::from_millis(150))
+        })
+        .await
+        .unwrap();
         assert!(res_slow.is_err(), "expected slow healthcheck timeout Err");
     }
 }

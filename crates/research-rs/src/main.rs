@@ -1073,6 +1073,54 @@ fn is_peer_reviewed_academic_candidate(cand: &SearchCandidate, host: &str) -> bo
 }
 
 const DEEP_SOURCES_PER_CHAPTER: usize = 5;
+const MAX_SOURCES_PER_HOST: usize = 2;
+
+fn select_with_soft_host_cap<T, F>(
+    items: Vec<T>,
+    limit: usize,
+    max_per_host: usize,
+    host_of: F,
+) -> (Vec<T>, Vec<T>)
+where
+    F: Fn(&T) -> &str,
+{
+    if limit == 0 || items.is_empty() {
+        return (Vec::new(), items);
+    }
+    let mut selected: Vec<T> = Vec::with_capacity(limit.min(items.len()));
+    let mut deferred: Vec<T> = Vec::new();
+    let mut host_counts: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        if selected.len() < limit {
+            let host = host_of(&item);
+            let count = if host.is_empty() {
+                0
+            } else {
+                host_counts.get(host).copied().unwrap_or(0)
+            };
+            if host.is_empty() || count < max_per_host {
+                if !host.is_empty() {
+                    *host_counts.entry(host.to_string()).or_insert(0) += 1;
+                }
+                selected.push(item);
+                continue;
+            }
+        }
+        deferred.push(item);
+    }
+
+    // Relax cleanly only if fewer than `limit` total candidates were selected under the cap.
+    let mut leftover: Vec<T> = Vec::new();
+    for item in deferred {
+        if selected.len() < limit {
+            selected.push(item);
+        } else {
+            leftover.push(item);
+        }
+    }
+    (selected, leftover)
+}
 
 pub(crate) fn rank_and_filter_candidates(
     topic: &str,
@@ -1087,6 +1135,7 @@ pub(crate) fn rank_and_filter_candidates(
         pboost: i32,
         rank: usize,
         academic_eligible: bool,
+        host_key: String,
         cand: SearchCandidate,
     }
 
@@ -1113,6 +1162,7 @@ pub(crate) fn rank_and_filter_candidates(
         {
             continue;
         }
+        let host_key = host.strip_prefix("www.").unwrap_or(&host).to_string();
         let pboost = provenance_boost(&cand);
         scored.push(ScoredCandidate {
             entity_hits,
@@ -1121,6 +1171,7 @@ pub(crate) fn rank_and_filter_candidates(
             pboost,
             rank,
             academic_eligible,
+            host_key,
             cand,
         });
     }
@@ -1148,23 +1199,26 @@ pub(crate) fn rank_and_filter_candidates(
                 academic_fallback.push(item);
             }
         }
-        // Reserve 1-2 peer-reviewed OpenAlex/arXiv slots (total_score >= 3) on brand-anchored prompts.
-        let academic_quota = (max_sources / 2).min(2);
-        let mut selected: Vec<ScoredCandidate> = Vec::with_capacity(max_sources);
-        let mut overflow_academic: Vec<ScoredCandidate> = Vec::new();
-        for item in primary {
-            if selected.len() < max_sources {
-                selected.push(item);
-            } else if item.academic_eligible {
-                overflow_academic.push(item);
-            }
-        }
+        // Soft per-host cap (max 2/host) preserves distinct primary sources before relaxing.
+        let (mut selected, leftover) =
+            select_with_soft_host_cap(primary, max_sources, MAX_SOURCES_PER_HOST, |s| &s.host_key);
+        let mut overflow_academic: Vec<ScoredCandidate> = leftover
+            .into_iter()
+            .filter(|s| s.academic_eligible)
+            .collect();
         overflow_academic.extend(academic_fallback);
 
+        // Reserve 1-2 peer-reviewed OpenAlex/arXiv slots (total_score >= 3) on brand-anchored prompts.
+        let academic_quota = (max_sources / 2).min(2);
         let existing_academic = selected.iter().filter(|s| s.academic_eligible).count();
         let needed = academic_quota.saturating_sub(existing_academic);
         if needed > 0 && !overflow_academic.is_empty() {
-            let extras: Vec<ScoredCandidate> = overflow_academic.into_iter().take(needed).collect();
+            let (extras, _) = select_with_soft_host_cap(
+                overflow_academic,
+                needed,
+                MAX_SOURCES_PER_HOST,
+                |s| &s.host_key,
+            );
             let evict = (selected.len() + extras.len()).saturating_sub(max_sources);
             for _ in 0..evict {
                 if let Some(pos) = selected.iter().rposition(|s| !s.academic_eligible) {
@@ -1180,11 +1234,9 @@ pub(crate) fn rank_and_filter_candidates(
         scored.retain(|s| s.total_score >= 1);
     }
     scored.sort_by(cmp_scored);
-    scored
-        .into_iter()
-        .take(max_sources)
-        .map(|s| s.cand)
-        .collect()
+    let (selected, _) =
+        select_with_soft_host_cap(scored, max_sources, MAX_SOURCES_PER_HOST, |s| &s.host_key);
+    selected.into_iter().map(|s| s.cand).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5569,6 +5621,238 @@ mod tests {
                 .iter()
                 .any(|c| c.canonical_url == "https://dl.acm.org/doi/10.1145/3600000.3600001"),
             "brand-matching OpenAlex paper must be retained"
+        );
+    }
+
+    #[test]
+    fn test_rank_and_filter_soft_per_host_cap_preserves_distinct_primary_sources() {
+        // 1. Brand-anchored deep chapter (max_sources = DEEP_SOURCES_PER_CHAPTER = 5):
+        // 4 high-scoring openzfs.github.io pages must be soft-capped at 2 so a distinct primary
+        // source (lwn.net / usenix.org) wins the 3rd non-academic slot alongside 2 reserved academic slots.
+        let topic = "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
+        let mut cands: Vec<(usize, SearchCandidate)> = (0..4)
+            .map(|i| {
+                (
+                    i,
+                    SearchCandidate {
+                        canonical_url: format!(
+                            "https://openzfs.github.io/openzfs-docs/Performance/arc-doc-{i}.html"
+                        ),
+                        title: format!("OpenZFS ARC Eviction Policy NVMe Scheduling Guide {i}"),
+                        snippet: "OpenZFS ZFS ARC eviction policy and NVMe scheduling tuning."
+                            .to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        cands.push((
+            4,
+            SearchCandidate {
+                canonical_url: "https://lwn.net/Articles/987654/".to_string(),
+                title: "OpenZFS ARC Eviction Policy Notes on Linux NVMe".to_string(),
+                snippet: "LWN coverage of OpenZFS ARC eviction policy.".to_string(),
+                provider: Some("searxng".to_string()),
+                ..Default::default()
+            },
+        ));
+        cands.push((
+            5,
+            SearchCandidate {
+                canonical_url: "https://www.usenix.org/conference/fast24/openzfs-arc".to_string(),
+                title: "OpenZFS ARC Study".to_string(),
+                snippet: "USENIX FAST OpenZFS analysis.".to_string(),
+                provider: Some("searxng".to_string()),
+                ..Default::default()
+            },
+        ));
+        cands.push((
+            10,
+            SearchCandidate {
+                canonical_url: "https://dl.acm.org/doi/10.1145/3552326.3587451".to_string(),
+                title: "Stochastic Queueing Models for Adaptive Cache Eviction Policy".to_string(),
+                snippet: "Analyzes stochastic queueing models and eviction policy scheduling."
+                    .to_string(),
+                provider: Some("openalex".to_string()),
+                citation_count: Some(92),
+                doi: Some("10.1145/3552326.3587451".to_string()),
+                ..Default::default()
+            },
+        ));
+        cands.push((
+            11,
+            SearchCandidate {
+                canonical_url: "https://arxiv.org/abs/2402.09123".to_string(),
+                title: "Queueing Models and Eviction Scheduling Under Stochastic Arrivals"
+                    .to_string(),
+                snippet: "Derives stochastic queueing models for eviction scheduling policies."
+                    .to_string(),
+                provider: Some("arxiv".to_string()),
+                ..Default::default()
+            },
+        ));
+
+        let out = rank_and_filter_candidates(
+            topic,
+            "systems-and-hardware",
+            cands,
+            DEEP_SOURCES_PER_CHAPTER,
+        );
+        assert_eq!(out.len(), 5);
+        let openzfs_count = out
+            .iter()
+            .filter(|c| c.canonical_url.contains("openzfs.github.io"))
+            .count();
+        assert_eq!(
+            openzfs_count, 2,
+            "soft per-host cap must limit openzfs.github.io to 2 pages when distinct primary sources exist: {:?}",
+            out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            out.iter()
+                .any(|c| c.canonical_url.contains("lwn.net") || c.canonical_url.contains("usenix.org")),
+            "distinct primary host (lwn.net/usenix.org) must claim the 3rd non-academic slot: {:?}",
+            out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+        );
+        let academic_count = out
+            .iter()
+            .filter(|c| matches!(c.provider.as_deref(), Some("openalex" | "arxiv")))
+            .count();
+        assert_eq!(
+            academic_count, 2,
+            "Wave 7B 2-slot academic reservation must remain intact"
+        );
+
+        // 2. Non-brand-anchored prompt: 4 docs.kernel.org pages must be capped at 2 when
+        // 3 distinct hosts exist (lwn.net, usenix.org, arxiv.org).
+        let generic_topic = "page cache writeback throttling algorithms";
+        let mut generic_cands: Vec<(usize, SearchCandidate)> = (0..4)
+            .map(|i| {
+                (
+                    i,
+                    SearchCandidate {
+                        canonical_url: format!("https://docs.kernel.org/mm/writeback-{i}.html"),
+                        title: format!("Page Cache Writeback Throttling Algorithms {i}"),
+                        snippet: "Kernel page cache writeback throttling algorithms documentation."
+                            .to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        generic_cands.push((
+            4,
+            SearchCandidate {
+                canonical_url: "https://lwn.net/Articles/654321/".to_string(),
+                title: "Page Cache Writeback Throttling".to_string(),
+                snippet: "Writeback throttling analysis.".to_string(),
+                ..Default::default()
+            },
+        ));
+        generic_cands.push((
+            5,
+            SearchCandidate {
+                canonical_url: "https://usenix.org/paper/writeback-cache".to_string(),
+                title: "Page Cache Writeback Study".to_string(),
+                snippet: "Writeback throttling evaluation.".to_string(),
+                ..Default::default()
+            },
+        ));
+        generic_cands.push((
+            6,
+            SearchCandidate {
+                canonical_url: "https://arxiv.org/abs/2501.00123".to_string(),
+                title: "Algorithms for Page Cache Writeback Throttling".to_string(),
+                snippet: "Formal page cache writeback throttling model.".to_string(),
+                provider: Some("arxiv".to_string()),
+                ..Default::default()
+            },
+        ));
+        let generic_out = rank_and_filter_candidates(
+            generic_topic,
+            "systems-and-hardware",
+            generic_cands,
+            DEEP_SOURCES_PER_CHAPTER,
+        );
+        assert_eq!(generic_out.len(), 5);
+        let kernel_count = generic_out
+            .iter()
+            .filter(|c| c.canonical_url.contains("docs.kernel.org"))
+            .count();
+        assert_eq!(
+            kernel_count, 2,
+            "docs.kernel.org must be capped at 2 when distinct hosts fill remaining slots: {:?}",
+            generic_out.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+        );
+
+        // 3. Clean relaxation when fewer than max_sources total capped candidates exist,
+        // and www. normalization counts www.kernel.org + kernel.org as one host.
+        let scarce_cands = vec![
+            (
+                0,
+                SearchCandidate {
+                    canonical_url: "https://www.kernel.org/doc/writeback-0.html".to_string(),
+                    title: "Page Cache Writeback Throttling Algorithms 0".to_string(),
+                    snippet: "Page cache writeback throttling algorithms.".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                SearchCandidate {
+                    canonical_url: "https://kernel.org/doc/writeback-1.html".to_string(),
+                    title: "Page Cache Writeback Throttling Algorithms 1".to_string(),
+                    snippet: "Page cache writeback throttling algorithms.".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                SearchCandidate {
+                    canonical_url: "https://www.kernel.org/doc/writeback-2.html".to_string(),
+                    title: "Page Cache Writeback Throttling Algorithms 2".to_string(),
+                    snippet: "Page cache writeback throttling algorithms.".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                3,
+                SearchCandidate {
+                    canonical_url: "https://kernel.org/doc/writeback-3.html".to_string(),
+                    title: "Page Cache Writeback Throttling Algorithms 3".to_string(),
+                    snippet: "Page cache writeback throttling algorithms.".to_string(),
+                    ..Default::default()
+                },
+            ),
+            (
+                4,
+                SearchCandidate {
+                    canonical_url: "https://lwn.net/Articles/111111/".to_string(),
+                    title: "Page Cache Writeback".to_string(),
+                    snippet: "Writeback notes.".to_string(),
+                    ..Default::default()
+                },
+            ),
+        ];
+        // With max_sources = 3, www.kernel.org + kernel.org are normalized to kernel.org (cap 2),
+        // letting lwn.net take slot 3.
+        let out3 =
+            rank_and_filter_candidates(generic_topic, "systems-and-hardware", scarce_cands.clone(), 3);
+        assert_eq!(out3.len(), 3);
+        assert!(
+            out3.iter().any(|c| c.canonical_url.contains("lwn.net")),
+            "www.kernel.org and kernel.org must share the 2-page host cap so lwn.net enters slot 3: {:?}",
+            out3.iter().map(|c| c.canonical_url.as_str()).collect::<Vec<_>>()
+        );
+        // With max_sources = 5 and only 5 candidates total across 2 hosts, soft cap relaxes cleanly to 5.
+        let out_relaxed =
+            rank_and_filter_candidates(generic_topic, "systems-and-hardware", scarce_cands, 5);
+        assert_eq!(
+            out_relaxed.len(),
+            5,
+            "soft cap must relax cleanly when fewer than max_sources capped candidates exist"
         );
     }
 

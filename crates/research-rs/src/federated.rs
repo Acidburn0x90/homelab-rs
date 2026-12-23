@@ -1586,6 +1586,54 @@ const GENERIC_DOC_LEAVES: &[&str] = &[
     "getting-started",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocMirrorHostKind {
+    Rtd,
+    GithubPages,
+    CustomDocs,
+}
+
+fn classify_doc_mirror_host(host: &str) -> Option<(DocMirrorHostKind, &str)> {
+    let (kind, project) = if let Some(p) = host
+        .strip_suffix(".readthedocs.io")
+        .or_else(|| host.strip_suffix(".readthedocs.org"))
+        .or_else(|| host.strip_suffix(".rtfd.io"))
+    {
+        (DocMirrorHostKind::Rtd, p)
+    } else if let Some(p) = host.strip_suffix(".github.io") {
+        (DocMirrorHostKind::GithubPages, p)
+    } else if let Some(rest) = host.strip_prefix("docs.")
+        && let Some(p) = rest
+            .strip_suffix(".org")
+            .or_else(|| rest.strip_suffix(".io"))
+    {
+        (DocMirrorHostKind::CustomDocs, p)
+    } else {
+        return None;
+    };
+    if project.is_empty()
+        || project.contains('.')
+        || !project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some((kind, project))
+}
+
+fn strip_leading_doc_prefix(segs: &mut Vec<String>, project: &str) {
+    if !segs.is_empty()
+        && (segs[0] == project
+            || segs[0] == format!("{project}-docs")
+            || segs[0] == format!("{project}-doc")
+            || segs[0] == "docs"
+            || segs[0] == "doc")
+    {
+        segs.remove(0);
+    }
+}
+
 fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return Vec::new();
@@ -1594,20 +1642,9 @@ fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
         return Vec::new();
     };
     let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
-    let (is_rtd, project) = if let Some(p) = host
-        .strip_suffix(".readthedocs.io")
-        .or_else(|| host.strip_suffix(".readthedocs.org"))
-        .or_else(|| host.strip_suffix(".rtfd.io"))
-    {
-        (true, p)
-    } else if let Some(p) = host.strip_suffix(".github.io") {
-        (false, p)
-    } else {
+    let Some((kind, project)) = classify_doc_mirror_host(&host) else {
         return Vec::new();
     };
-    if project.is_empty() {
-        return Vec::new();
-    }
 
     let mut segs: Vec<String> = parsed
         .path()
@@ -1643,31 +1680,35 @@ fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
     }
 
     let mut stripped_project_repo: Option<String> = None;
-    if is_rtd {
-        if segs.len() >= 2 && is_rtd_lang(&segs[0]) {
-            segs.drain(0..2);
-        } else if !segs.is_empty() && is_doc_version_token(&segs[0]) {
-            segs.remove(0);
+    match kind {
+        DocMirrorHostKind::Rtd => {
+            if segs.len() >= 2 && is_rtd_lang(&segs[0]) {
+                segs.drain(0..2);
+            } else if !segs.is_empty() && is_doc_version_token(&segs[0]) {
+                segs.remove(0);
+            }
+            strip_leading_doc_prefix(&mut segs, project);
         }
-        if !segs.is_empty()
-            && (segs[0] == project
-                || segs[0] == format!("{project}-docs")
-                || segs[0] == format!("{project}-doc")
-                || segs[0] == "docs"
-                || segs[0] == "doc")
-        {
-            segs.remove(0);
-        }
-    } else {
-        if !segs.is_empty() {
-            if segs[0].ends_with("-docs") || segs[0].ends_with("-doc") {
-                stripped_project_repo = Some(segs.remove(0));
-            } else if segs[0] == project || segs[0] == "docs" || segs[0] == "doc" {
+        DocMirrorHostKind::GithubPages => {
+            if !segs.is_empty() {
+                if segs[0].ends_with("-docs") || segs[0].ends_with("-doc") {
+                    stripped_project_repo = Some(segs.remove(0));
+                } else if segs[0] == project || segs[0] == "docs" || segs[0] == "doc" {
+                    segs.remove(0);
+                }
+            }
+            if !segs.is_empty() && is_doc_version_token(&segs[0]) {
                 segs.remove(0);
             }
         }
-        if !segs.is_empty() && is_doc_version_token(&segs[0]) {
-            segs.remove(0);
+        DocMirrorHostKind::CustomDocs => {
+            strip_leading_doc_prefix(&mut segs, project);
+            if segs.len() >= 2 && is_rtd_lang(&segs[0]) && is_doc_version_token(&segs[1]) {
+                segs.drain(0..2);
+            } else if !segs.is_empty() && is_doc_version_token(&segs[0]) {
+                segs.remove(0);
+            }
+            strip_leading_doc_prefix(&mut segs, project);
         }
     }
 
@@ -1677,27 +1718,41 @@ fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
 
     let mut keys = Vec::with_capacity(2);
     keys.push(format!("proj:{project}/{}", segs.join("/")));
-    if segs.len() >= 2 {
-        let leaf = segs.last().map(String::as_str).unwrap_or("");
-        if !GENERIC_DOC_LEAVES.contains(&leaf) && !is_doc_version_token(leaf) {
-            let take_n = if segs.len() >= 3 && segs[segs.len() - 2].len() <= 2 {
-                3
-            } else {
-                2
-            };
-            keys.push(format!("suffix:{}", segs[segs.len() - take_n..].join("/")));
+    // Custom domains (docs.<project>.org/.io) emit ONLY strict project-scoped keys so unrelated
+    // sites sharing a path leaf/prefix never collide.
+    if kind != DocMirrorHostKind::CustomDocs {
+        if segs.len() >= 2 {
+            let leaf = segs.last().map(String::as_str).unwrap_or("");
+            if !GENERIC_DOC_LEAVES.contains(&leaf) && !is_doc_version_token(leaf) {
+                let take_n = if segs.len() >= 3 && segs[segs.len() - 2].len() <= 2 {
+                    3
+                } else {
+                    2
+                };
+                keys.push(format!("suffix:{}", segs[segs.len() - take_n..].join("/")));
+            }
+        } else if let Some(repo) = stripped_project_repo {
+            keys.push(format!("suffix:{repo}/{}", segs[0]));
         }
-    } else if let Some(repo) = stripped_project_repo {
-        keys.push(format!("suffix:{repo}/{}", segs[0]));
     }
     keys
 }
 
-fn candidate_url_host_tier(raw_url: &str) -> i32 {
-    Url::parse(raw_url)
-        .ok()
-        .and_then(|u| u.host_str().map(source_host_tier))
-        .unwrap_or(0)
+fn doc_mirror_host_priority(raw_url: &str) -> (i32, u8) {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return (0, 0);
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return (0, 0);
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let tier = source_host_tier(&host);
+    let kind_rank = match classify_doc_mirror_host(&host).map(|(k, _)| k) {
+        Some(DocMirrorHostKind::CustomDocs) => 2,
+        Some(DocMirrorHostKind::GithubPages) => 1,
+        _ => 0,
+    };
+    (tier, kind_rank)
 }
 
 fn candidate_identity_keys(
@@ -1803,8 +1858,8 @@ pub(crate) fn dedup_and_merge_candidates(
                 if let Some(ref id) = arxiv_key {
                     entry.cand.canonical_url = format!("https://arxiv.org/abs/{id}");
                 } else if !doc_mirror_keys.is_empty()
-                    && candidate_url_host_tier(&cand.canonical_url)
-                        > candidate_url_host_tier(&entry.cand.canonical_url)
+                    && doc_mirror_host_priority(&cand.canonical_url)
+                        > doc_mirror_host_priority(&entry.cand.canonical_url)
                 {
                     entry.cand.canonical_url = cand.canonical_url.clone();
                 }
@@ -2563,6 +2618,198 @@ mod tests {
             &HashSet::new(),
         );
         assert_eq!(roots.len(), 3, "proj-a and proj-b roots must stay distinct while OpenZFS root mirrors merge");
+    }
+
+    #[test]
+    fn test_custom_domain_sphinx_mkdocs_mirror_dedup_strict_project_matching() {
+        // Direct key invariants: custom docs.<project>.org / .io emit ONLY project-scoped keys
+        // (never unscoped suffix: keys) and reject multi-label custom subdomains.
+        let pytest_custom =
+            extract_doc_mirror_keys("https://docs.pytest.org/en/8.0.x/how-to/fixtures.html");
+        let pytest_rtd =
+            extract_doc_mirror_keys("https://pytest.readthedocs.io/en/latest/how-to/fixtures.html");
+        let pytest_gh =
+            extract_doc_mirror_keys("https://pytest.github.io/pytest-docs/how-to/fixtures.html");
+        assert_eq!(pytest_custom, vec!["proj:pytest/how-to/fixtures"]);
+        assert!(pytest_rtd.contains(&"proj:pytest/how-to/fixtures".to_string()));
+        assert!(pytest_gh.contains(&"proj:pytest/how-to/fixtures".to_string()));
+
+        let pydantic_custom =
+            extract_doc_mirror_keys("https://docs.pydantic.io/latest/concepts/models/");
+        let pydantic_rtd =
+            extract_doc_mirror_keys("https://pydantic.readthedocs.io/en/stable/concepts/models.html");
+        let pydantic_gh =
+            extract_doc_mirror_keys("https://pydantic.github.io/docs/concepts/models/index.html");
+        assert_eq!(pydantic_custom, vec!["proj:pydantic/concepts/models"]);
+        assert!(pydantic_rtd.contains(&"proj:pydantic/concepts/models".to_string()));
+        assert!(pydantic_gh.contains(&"proj:pydantic/concepts/models".to_string()));
+
+        // Strict project-name matching: unrelated projects, prefix-similar projects,
+        // 2-letter non-lang paths (mm/ vs fs/), and multi-label subdomains never collide.
+        let other_custom =
+            extract_doc_mirror_keys("https://docs.otherproj.org/en/8.0.x/how-to/fixtures.html");
+        assert_eq!(other_custom, vec!["proj:otherproj/how-to/fixtures"]);
+        assert!(
+            other_custom.iter().all(|k| !pytest_rtd.contains(k)),
+            "docs.otherproj.org must never share a mirror key with pytest.readthedocs.io"
+        );
+        let kernel_mm = extract_doc_mirror_keys("https://docs.kernel.org/mm/page_cache.html");
+        let kernel_fs = extract_doc_mirror_keys("https://docs.kernel.org/fs/page_cache.html");
+        assert_eq!(kernel_mm, vec!["proj:kernel/mm/page-cache"]);
+        assert_eq!(kernel_fs, vec!["proj:kernel/fs/page-cache"]);
+        assert!(
+            extract_doc_mirror_keys("https://docs.foo.bar.org/en/latest/how-to/fixtures.html")
+                .is_empty(),
+            "multi-label custom docs domain must not match loosely"
+        );
+
+        // End-to-end dedup across docs.<project>.org/.io, <project>.readthedocs.io, and <project>.github.io.
+        let mut global_seen = HashSet::new();
+        let batches = vec![(
+            0,
+            vec![
+                // Group 1 (pytest): RTD arrives first, custom docs.pytest.org & github.io merge + prefer custom docs.
+                SearchCandidate {
+                    canonical_url: "https://pytest.readthedocs.io/en/latest/how-to/fixtures.html"
+                        .to_string(),
+                    title: "How to use fixtures — pytest".to_string(),
+                    snippet: "RTD snippet.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.pytest.org/en/8.0.x/how-to/fixtures.html"
+                        .to_string(),
+                    title: "How to use fixtures — pytest documentation".to_string(),
+                    snippet: "Authoritative Sphinx documentation for pytest fixtures.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://pytest.github.io/pytest-docs/how-to/fixtures.html"
+                        .to_string(),
+                    title: "pytest fixtures github pages".to_string(),
+                    snippet: "GH mirror.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                // Group 2 (pydantic): MkDocs custom .io domain + RTD + github.io collapse to 1.
+                SearchCandidate {
+                    canonical_url: "https://pydantic.readthedocs.io/en/stable/concepts/models.html"
+                        .to_string(),
+                    title: "Models — Pydantic RTD".to_string(),
+                    snippet: "RTD models.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.pydantic.io/latest/concepts/models/".to_string(),
+                    title: "Models — Pydantic Documentation".to_string(),
+                    snippet: "Detailed MkDocs custom-domain documentation for Pydantic models."
+                        .to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://pydantic.github.io/docs/concepts/models/index.html"
+                        .to_string(),
+                    title: "Models — Pydantic GH".to_string(),
+                    snippet: "GH mirror.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                // Distinct unrelated sites with identical paths MUST NOT collide.
+                SearchCandidate {
+                    canonical_url: "https://docs.otherproj.org/en/8.0.x/how-to/fixtures.html"
+                        .to_string(),
+                    title: "OtherProj Fixtures".to_string(),
+                    snippet: "Unrelated project fixtures.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://docs.kernel.org/en/latest/internals/arc-eviction.html"
+                        .to_string(),
+                    title: "Kernel Internals".to_string(),
+                    snippet: "Unrelated kernel doc.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://alice.github.io/storage-docs/internals/arc-eviction.html"
+                        .to_string(),
+                    title: "Alice Storage Docs".to_string(),
+                    snippet: "Unrelated github.io doc.".to_string(),
+                    provider: Some("searxng".to_string()),
+                    ..Default::default()
+                },
+            ],
+        )];
+
+        let (merged, raw_count, _) = dedup_and_merge_candidates(batches, &global_seen);
+        assert_eq!(raw_count, 9);
+        // 2 collapsed mirror groups (pytest, pydantic) + 3 distinct sites = 5 unique candidates.
+        assert_eq!(
+            merged.len(),
+            5,
+            "expected 5 unique candidates after custom-domain mirror dedup, got: {:?}",
+            merged
+                .iter()
+                .map(|(_, c)| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|(_, c)| c.canonical_url == "https://docs.pytest.org/en/8.0.x/how-to/fixtures.html"),
+            "should prefer custom docs.pytest.org over pytest.readthedocs.io"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|(_, c)| c.canonical_url == "https://docs.pydantic.io/latest/concepts/models/"),
+            "should prefer custom docs.pydantic.io over pydantic.readthedocs.io"
+        );
+
+        // Cross-chapter global_seen blocks RTD/github.io mirrors of docs.pytest.org,
+        // without blocking unrelated docs.alpha.org with the same path.
+        for (_, cand) in &merged {
+            record_global_seen(&mut global_seen, cand);
+        }
+        let (ch2, _, _) = dedup_and_merge_candidates(
+            vec![(
+                0,
+                vec![
+                    SearchCandidate {
+                        canonical_url: "https://pytest.readthedocs.io/en/stable/how-to/fixtures.html"
+                            .to_string(),
+                        title: "Dup pytest RTD".to_string(),
+                        snippet: "dup".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://pydantic.github.io/pydantic-docs/concepts/models.html"
+                            .to_string(),
+                        title: "Dup pydantic GH".to_string(),
+                        snippet: "dup".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://docs.alpha.org/en/latest/how-to/fixtures.html"
+                            .to_string(),
+                        title: "Alpha Fixtures".to_string(),
+                        snippet: "Distinct project.".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            )],
+            &global_seen,
+        );
+        assert_eq!(ch2.len(), 1);
+        assert_eq!(
+            ch2[0].1.canonical_url,
+            "https://docs.alpha.org/en/latest/how-to/fixtures.html"
+        );
     }
 
     #[tokio::test]

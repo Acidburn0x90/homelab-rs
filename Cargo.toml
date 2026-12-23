@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/homelab-core", "crates/atlas-rs", "crates/ldr-router-rs", "crates/vault-ctl", "crates/research-rs"]
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true

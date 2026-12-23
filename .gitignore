@@ -1,0 +1,12 @@
+/target/
+graphify-out/
+*.tmp
+*.bak
+.env*
+*.secret
+*.key
+*.pem
+cookies/
+secrets/
+scratch/
+*.log

@@ -1,5 +1,5 @@
 use crate::SearchCandidate;
-use homelab_core::{canonicalize_url, html_to_clean_text, is_junk_host};
+use homelab_core::{canonicalize_url, html_to_clean_text, is_junk_host, source_host_tier};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -1488,7 +1488,221 @@ pub(crate) fn provenance_boost(cand: &SearchCandidate) -> i32 {
     (cite_boost + hn_boost + corrob_boost).clamp(0, 8)
 }
 
-fn candidate_identity_keys(cand: &SearchCandidate) -> (String, Option<String>, Option<String>) {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_doc_segment(raw: &str) -> String {
+    let decoded = decode_percent_ascii(raw).to_ascii_lowercase();
+    let mut out = String::with_capacity(decoded.len());
+    let mut last_dash = false;
+    for ch in decoded.trim().chars() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.push(ch);
+            last_dash = false;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn is_rtd_lang(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_alphabetic))
+        || (bytes.len() == 5
+            && bytes[2] == b'-'
+            && bytes[..2].iter().all(u8::is_ascii_alphabetic)
+            && bytes[3..].iter().all(u8::is_ascii_alphabetic))
+}
+
+fn is_doc_version_token(seg: &str) -> bool {
+    if matches!(
+        seg,
+        "latest" | "stable" | "master" | "main" | "head" | "dev" | "next" | "current"
+    ) {
+        return true;
+    }
+    if seg.ends_with("-release") || seg.ends_with("-branch") || seg.ends_with("-stable") {
+        return true;
+    }
+    if let Some(rest) = seg.strip_prefix('v')
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if seg.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && (seg.contains('.') || (seg.len() >= 4 && seg.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return true;
+    }
+    seg.contains('.')
+        && seg
+            .split('-')
+            .any(|part| part.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+const GENERIC_DOC_LEAVES: &[&str] = &[
+    "overview",
+    "intro",
+    "introduction",
+    "about",
+    "home",
+    "readme",
+    "faq",
+    "changelog",
+    "contributing",
+    "license",
+    "install",
+    "installation",
+    "quickstart",
+    "getting-started",
+];
+
+fn extract_doc_mirror_keys(raw_url: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return Vec::new();
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let (is_rtd, project) = if let Some(p) = host
+        .strip_suffix(".readthedocs.io")
+        .or_else(|| host.strip_suffix(".readthedocs.org"))
+        .or_else(|| host.strip_suffix(".rtfd.io"))
+    {
+        (true, p)
+    } else if let Some(p) = host.strip_suffix(".github.io") {
+        (false, p)
+    } else {
+        return Vec::new();
+    };
+    if project.is_empty() {
+        return Vec::new();
+    }
+
+    let mut segs: Vec<String> = parsed
+        .path()
+        .split('/')
+        .map(normalize_doc_segment)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(last) = segs.last_mut() {
+        for ext in [".html", ".htm", ".md"] {
+            if let Some(stripped) = last.strip_suffix(ext)
+                && !stripped.is_empty()
+            {
+                *last = stripped.trim_end_matches('-').to_string();
+                break;
+            }
+        }
+    }
+    if segs.last().is_some_and(|s| s == "index") {
+        segs.pop();
+    }
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    // Strip branch/version segment directly inside /man/<ver>/<section>/<page>.
+    let mut i = 0;
+    while i + 2 < segs.len() {
+        if segs[i] == "man" && is_doc_version_token(&segs[i + 1]) {
+            segs.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut stripped_project_repo: Option<String> = None;
+    if is_rtd {
+        if segs.len() >= 2 && is_rtd_lang(&segs[0]) {
+            segs.drain(0..2);
+        } else if !segs.is_empty() && is_doc_version_token(&segs[0]) {
+            segs.remove(0);
+        }
+        if !segs.is_empty()
+            && (segs[0] == project
+                || segs[0] == format!("{project}-docs")
+                || segs[0] == format!("{project}-doc")
+                || segs[0] == "docs"
+                || segs[0] == "doc")
+        {
+            segs.remove(0);
+        }
+    } else {
+        if !segs.is_empty() {
+            if segs[0].ends_with("-docs") || segs[0].ends_with("-doc") {
+                stripped_project_repo = Some(segs.remove(0));
+            } else if segs[0] == project || segs[0] == "docs" || segs[0] == "doc" {
+                segs.remove(0);
+            }
+        }
+        if !segs.is_empty() && is_doc_version_token(&segs[0]) {
+            segs.remove(0);
+        }
+    }
+
+    if segs.is_empty() {
+        return vec![format!("proj:{project}/__root__")];
+    }
+
+    let mut keys = Vec::with_capacity(2);
+    keys.push(format!("proj:{project}/{}", segs.join("/")));
+    if segs.len() >= 2 {
+        let leaf = segs.last().map(String::as_str).unwrap_or("");
+        if !GENERIC_DOC_LEAVES.contains(&leaf) && !is_doc_version_token(leaf) {
+            let take_n = if segs.len() >= 3 && segs[segs.len() - 2].len() <= 2 {
+                3
+            } else {
+                2
+            };
+            keys.push(format!("suffix:{}", segs[segs.len() - take_n..].join("/")));
+        }
+    } else if let Some(repo) = stripped_project_repo {
+        keys.push(format!("suffix:{repo}/{}", segs[0]));
+    }
+    keys
+}
+
+fn candidate_url_host_tier(raw_url: &str) -> i32 {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(source_host_tier))
+        .unwrap_or(0)
+}
+
+fn candidate_identity_keys(
+    cand: &SearchCandidate,
+) -> (String, Option<String>, Option<String>, Vec<String>) {
     let doi_key = cand
         .doi
         .as_deref()
@@ -1501,7 +1715,12 @@ fn candidate_identity_keys(cand: &SearchCandidate) -> (String, Option<String>, O
     } else {
         cand.canonical_url.clone()
     };
-    (url_key, arxiv_key, doi_key)
+    let doc_mirror_keys = if arxiv_key.is_none() && doi_key.is_none() {
+        extract_doc_mirror_keys(&cand.canonical_url)
+    } else {
+        Vec::new()
+    };
+    (url_key, arxiv_key, doi_key, doc_mirror_keys)
 }
 
 fn is_synthetic_snippet(s: &str) -> bool {
@@ -1524,6 +1743,7 @@ pub(crate) fn dedup_and_merge_candidates(
     let mut url_to_idx: HashMap<String, usize> = HashMap::new();
     let mut arxiv_to_idx: HashMap<String, usize> = HashMap::new();
     let mut doi_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut doc_mirror_to_idx: HashMap<String, usize> = HashMap::new();
 
     let mut raw_count = 0usize;
     let mut provider_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1538,7 +1758,7 @@ pub(crate) fn dedup_and_merge_candidates(
                 .unwrap_or_else(|| "searxng".to_string());
             *provider_counts.entry(prov.clone()).or_insert(0) += 1;
 
-            let (url_key, arxiv_key, doi_key) = candidate_identity_keys(&cand);
+            let (url_key, arxiv_key, doi_key, doc_mirror_keys) = candidate_identity_keys(&cand);
             if global_seen.contains(&cand.canonical_url)
                 || global_seen.contains(&url_key)
                 || arxiv_key
@@ -1547,6 +1767,9 @@ pub(crate) fn dedup_and_merge_candidates(
                 || doi_key
                     .as_ref()
                     .is_some_and(|d| global_seen.contains(&format!("doi:{d}")))
+                || doc_mirror_keys
+                    .iter()
+                    .any(|k| global_seen.contains(&format!("docmirror:{k}")))
             {
                 continue;
             }
@@ -1562,6 +1785,11 @@ pub(crate) fn dedup_and_merge_candidates(
                 .as_ref()
                 .and_then(|id| arxiv_to_idx.get(id).copied())
                 .or_else(|| doi_key.as_ref().and_then(|d| doi_to_idx.get(d).copied()))
+                .or_else(|| {
+                    doc_mirror_keys
+                        .iter()
+                        .find_map(|k| doc_mirror_to_idx.get(k).copied())
+                })
                 .or_else(|| url_to_idx.get(&url_key).copied())
                 .or_else(|| url_to_idx.get(&cand.canonical_url).copied());
 
@@ -1570,9 +1798,15 @@ pub(crate) fn dedup_and_merge_candidates(
                 entry.providers.insert(prov);
                 entry.cand.corroboration_count = entry.providers.len();
 
-                // Prefer canonical arXiv URL so downstream /html/<id> extraction fires.
+                // Prefer canonical arXiv URL so downstream /html/<id> extraction fires,
+                // or prefer higher-tier primary doc mirror (e.g., openzfs.github.io > openzfs.readthedocs.io).
                 if let Some(ref id) = arxiv_key {
                     entry.cand.canonical_url = format!("https://arxiv.org/abs/{id}");
+                } else if !doc_mirror_keys.is_empty()
+                    && candidate_url_host_tier(&cand.canonical_url)
+                        > candidate_url_host_tier(&entry.cand.canonical_url)
+                {
+                    entry.cand.canonical_url = cand.canonical_url.clone();
                 }
                 // Retain richest non-synthetic snippet.
                 let incoming_better = (!is_synthetic_snippet(&cand.snippet)
@@ -1613,6 +1847,9 @@ pub(crate) fn dedup_and_merge_candidates(
                 if let Some(d) = doi_key {
                     doi_to_idx.insert(d, idx);
                 }
+                for k in doc_mirror_keys {
+                    doc_mirror_to_idx.insert(k, idx);
+                }
             } else {
                 let idx = entries.len();
                 let mut providers = HashSet::new();
@@ -1625,6 +1862,9 @@ pub(crate) fn dedup_and_merge_candidates(
                 }
                 if let Some(d) = doi_key {
                     doi_to_idx.insert(d, idx);
+                }
+                for k in doc_mirror_keys {
+                    doc_mirror_to_idx.insert(k, idx);
                 }
                 entries.push(MergedEntry {
                     rank,
@@ -1644,7 +1884,7 @@ pub(crate) fn dedup_and_merge_candidates(
 }
 
 pub(crate) fn record_global_seen(global_seen: &mut HashSet<String>, cand: &SearchCandidate) -> bool {
-    let (url_key, arxiv_key, doi_key) = candidate_identity_keys(cand);
+    let (url_key, arxiv_key, doi_key, doc_mirror_keys) = candidate_identity_keys(cand);
     let inserted = global_seen.insert(cand.canonical_url.clone());
     global_seen.insert(url_key);
     if let Some(id) = arxiv_key {
@@ -1652,6 +1892,9 @@ pub(crate) fn record_global_seen(global_seen: &mut HashSet<String>, cand: &Searc
     }
     if let Some(d) = doi_key {
         global_seen.insert(format!("doi:{d}"));
+    }
+    for k in doc_mirror_keys {
+        global_seen.insert(format!("docmirror:{k}"));
     }
     inserted
 }
@@ -2118,6 +2361,208 @@ mod tests {
         );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].canonical_url, "https://github.com/sched-ext/scx");
+    }
+
+    #[test]
+    fn test_dedup_and_merge_doc_mirrors_intra_and_cross_chapter() {
+        let mut global_seen = HashSet::new();
+        let batches = vec![
+            (
+                0,
+                vec![
+                    // RTD arrives first; openzfs.github.io mirror should merge and upgrade URL tier.
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.readthedocs.io/en/latest/Performance%20and%20Tuning/Module%20Parameters.html".to_string(),
+                        title: "Module Parameters — OpenZFS".to_string(),
+                        snippet: "Short RTD snippet.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/Performance%20and%20Tuning/Module%20Parameters.html".to_string(),
+                        title: "Module Parameters — OpenZFS Documentation".to_string(),
+                        snippet: "Detailed primary OpenZFS documentation for zfs_arc_max and eviction parameters.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://mirror-fork.github.io/openzfs-docs/Performance%20and%20Tuning/Module%20Parameters.html".to_string(),
+                        title: "Module Parameters mirror".to_string(),
+                        snippet: "Fork mirror.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    // Versioned man page mirrors across github.io + readthedocs.io must collapse to 1.
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/man/master/4/zfs.4.html".to_string(),
+                        title: "zfs.4 — OpenZFS man page".to_string(),
+                        snippet: "ZFS kernel module parameters man page.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/man/v2.2/4/zfs.4.html".to_string(),
+                        title: "zfs.4 v2.2".to_string(),
+                        snippet: "ZFS 2.2 man page.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.readthedocs.io/en/zfs-2.2-release/man/4/zfs.4.html".to_string(),
+                        title: "zfs.4 RTD".to_string(),
+                        snippet: "RTD man page.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    // Generic *.github.io matching multi-segment path suffix must collapse to 1.
+                    SearchCandidate {
+                        canonical_url: "https://alice.github.io/storage-docs/internals/arc-eviction.html".to_string(),
+                        title: "ARC Eviction Internals".to_string(),
+                        snippet: "ARC eviction details.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://bob.github.io/mirror/internals/arc-eviction.html".to_string(),
+                        title: "ARC Eviction Internals (mirror)".to_string(),
+                        snippet: "Mirrored ARC eviction details.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    // Distinct pages MUST remain separate (zero false-positive dedup).
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/Performance%20and%20Tuning/Workload%20Tuning.html".to_string(),
+                        title: "Workload Tuning — OpenZFS".to_string(),
+                        snippet: "Workload tuning guide.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/man/master/8/zpool.8.html".to_string(),
+                        title: "zpool.8 — OpenZFS man page".to_string(),
+                        snippet: "zpool administration.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://projecta.github.io/docs/overview.html".to_string(),
+                        title: "Project A Overview".to_string(),
+                        snippet: "Project A docs.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://projectb.github.io/docs/overview.html".to_string(),
+                        title: "Project B Overview".to_string(),
+                        snippet: "Project B docs.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://example.com/internals/arc-eviction.html".to_string(),
+                        title: "Independent Blog on ARC Eviction".to_string(),
+                        snippet: "Non-mirror independent blog.".to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+        ];
+
+        let (merged, raw_count, _) = dedup_and_merge_candidates(batches, &global_seen);
+        assert_eq!(raw_count, 13);
+        // 3 mirror groups (1+1+1) + 5 distinct pages = 8 unique candidates.
+        assert_eq!(
+            merged.len(),
+            8,
+            "expected 8 unique candidates after doc-mirror dedup, got: {:?}",
+            merged
+                .iter()
+                .map(|(_, c)| c.canonical_url.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        let mod_params = merged
+            .iter()
+            .find(|(_, c)| c.canonical_url.contains("Module%20Parameters"))
+            .expect("module parameters entry");
+        assert_eq!(
+            mod_params.1.canonical_url,
+            "https://openzfs.github.io/openzfs-docs/Performance%20and%20Tuning/Module%20Parameters.html",
+            "should prefer primary-tier openzfs.github.io over openzfs.readthedocs.io"
+        );
+
+        // Recording into global_seen must block cross-chapter mirrors on RTD and *.github.io.
+        for (_, cand) in &merged {
+            record_global_seen(&mut global_seen, cand);
+        }
+        let (chapter2, _, _) = dedup_and_merge_candidates(
+            vec![(
+                0,
+                vec![
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.readthedocs.io/en/zfs-2.2-release/Performance%20and%20Tuning/Module%20Parameters.html".to_string(),
+                        title: "Dup RTD release mirror".to_string(),
+                        snippet: "dup".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://another-fork.github.io/openzfs-docs/Performance%20and%20Tuning/Module%20Parameters.html".to_string(),
+                        title: "Dup github.io mirror".to_string(),
+                        snippet: "dup".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.readthedocs.io/en/latest/Basic%20Concepts/RAIDZ.html".to_string(),
+                        title: "Distinct Chapter 2 Page".to_string(),
+                        snippet: "RAIDZ documentation.".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            )],
+            &global_seen,
+        );
+        assert_eq!(chapter2.len(), 1);
+        assert_eq!(
+            chapter2[0].1.canonical_url,
+            "https://openzfs.readthedocs.io/en/latest/Basic%20Concepts/RAIDZ.html"
+        );
+
+        // Unrelated ReadTheDocs root pages (/en/latest/) must NOT collide across projects,
+        // while same-project root mirrors (openzfs.github.io/openzfs-docs/ vs openzfs.readthedocs.io/en/latest/) MUST merge.
+        let (roots, _, _) = dedup_and_merge_candidates(
+            vec![(
+                0,
+                vec![
+                    SearchCandidate {
+                        canonical_url: "https://proj-a.readthedocs.io/en/latest/".to_string(),
+                        title: "Project A Docs".to_string(),
+                        snippet: "A".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://proj-b.readthedocs.io/en/latest/".to_string(),
+                        title: "Project B Docs".to_string(),
+                        snippet: "B".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.readthedocs.io/en/latest/".to_string(),
+                        title: "OpenZFS RTD Root".to_string(),
+                        snippet: "RTD root".to_string(),
+                        ..Default::default()
+                    },
+                    SearchCandidate {
+                        canonical_url: "https://openzfs.github.io/openzfs-docs/".to_string(),
+                        title: "OpenZFS GitHub Pages Root".to_string(),
+                        snippet: "Primary root".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            )],
+            &HashSet::new(),
+        );
+        assert_eq!(roots.len(), 3, "proj-a and proj-b roots must stay distinct while OpenZFS root mirrors merge");
     }
 
     #[tokio::test]

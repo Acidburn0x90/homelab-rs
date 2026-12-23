@@ -1062,18 +1062,46 @@ fn is_arxiv_url(raw_url: &str) -> bool {
     host == "arxiv.org" || host.ends_with(".arxiv.org")
 }
 
+fn is_peer_reviewed_academic_candidate(cand: &SearchCandidate, host: &str) -> bool {
+    matches!(
+        cand.provider.as_deref(),
+        Some("openalex" | "arxiv" | "crossref")
+    ) || is_arxiv_url(&cand.canonical_url)
+        || host == "openalex.org"
+        || host.ends_with(".openalex.org")
+        || cand.doi.is_some()
+}
+
+const DEEP_SOURCES_PER_CHAPTER: usize = 5;
+
 pub(crate) fn rank_and_filter_candidates(
     topic: &str,
     domain: &str,
     candidates: Vec<(usize, SearchCandidate)>,
     max_sources: usize,
 ) -> Vec<SearchCandidate> {
+    struct ScoredCandidate {
+        entity_hits: usize,
+        total_score: usize,
+        tier: i32,
+        pboost: i32,
+        rank: usize,
+        academic_eligible: bool,
+        cand: SearchCandidate,
+    }
+
     let has_topic_entities = !topic_entity_tokens(topic).is_empty();
-    let mut scored: Vec<(usize, usize, i32, i32, usize, SearchCandidate)> =
-        Vec::with_capacity(candidates.len());
+    let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(candidates.len());
     for (rank, cand) in candidates {
         let (entity_hits, total_score) =
             topic_relevance_detail(topic, &cand.title, &cand.canonical_url, &cand.snippet);
+        let host = Url::parse(&cand.canonical_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+            .unwrap_or_default();
+        let tier = source_host_tier(&host);
+        let academic_eligible =
+            is_peer_reviewed_academic_candidate(&cand, &host) && total_score >= 3 && tier >= 0;
         if has_topic_entities
             && domain != "ai-and-ml"
             && domain != "agentic-engineering"
@@ -1081,35 +1109,81 @@ pub(crate) fn rank_and_filter_candidates(
             && domain != "math-and-theory"
             && entity_hits == 0
             && is_arxiv_url(&cand.canonical_url)
+            && !academic_eligible
         {
             continue;
         }
-        let host = Url::parse(&cand.canonical_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default();
-        let tier = source_host_tier(&host);
         let pboost = provenance_boost(&cand);
-        scored.push((entity_hits, total_score, tier, pboost, rank, cand));
+        scored.push(ScoredCandidate {
+            entity_hits,
+            total_score,
+            tier,
+            pboost,
+            rank,
+            academic_eligible,
+            cand,
+        });
     }
 
-    if has_topic_entities && scored.iter().any(|(eh, _, _, _, _, _)| *eh > 0) {
-        scored.retain(|(eh, _, _, _, _, _)| *eh > 0);
-    } else if scored.iter().any(|(_, ts, _, _, _, _)| *ts >= 1) {
-        scored.retain(|(_, ts, _, _, _, _)| *ts >= 1);
+    let cmp_scored = |a: &ScoredCandidate, b: &ScoredCandidate| {
+        b.entity_hits
+            .cmp(&a.entity_hits)
+            .then_with(|| {
+                (b.total_score as i32 + b.tier * 2 + b.pboost)
+                    .cmp(&(a.total_score as i32 + a.tier * 2 + a.pboost))
+            })
+            .then_with(|| b.tier.cmp(&a.tier))
+            .then_with(|| b.pboost.cmp(&a.pboost))
+            .then_with(|| a.rank.cmp(&b.rank))
+    };
+
+    if has_topic_entities && scored.iter().any(|s| s.entity_hits > 0) {
+        scored.sort_by(cmp_scored);
+        let mut primary: Vec<ScoredCandidate> = Vec::new();
+        let mut academic_fallback: Vec<ScoredCandidate> = Vec::new();
+        for item in scored {
+            if item.entity_hits > 0 {
+                primary.push(item);
+            } else if item.academic_eligible {
+                academic_fallback.push(item);
+            }
+        }
+        // Reserve 1-2 peer-reviewed OpenAlex/arXiv slots (total_score >= 3) on brand-anchored prompts.
+        let academic_quota = (max_sources / 2).min(2);
+        let mut selected: Vec<ScoredCandidate> = Vec::with_capacity(max_sources);
+        let mut overflow_academic: Vec<ScoredCandidate> = Vec::new();
+        for item in primary {
+            if selected.len() < max_sources {
+                selected.push(item);
+            } else if item.academic_eligible {
+                overflow_academic.push(item);
+            }
+        }
+        overflow_academic.extend(academic_fallback);
+
+        let existing_academic = selected.iter().filter(|s| s.academic_eligible).count();
+        let needed = academic_quota.saturating_sub(existing_academic);
+        if needed > 0 && !overflow_academic.is_empty() {
+            let extras: Vec<ScoredCandidate> = overflow_academic.into_iter().take(needed).collect();
+            let evict = (selected.len() + extras.len()).saturating_sub(max_sources);
+            for _ in 0..evict {
+                if let Some(pos) = selected.iter().rposition(|s| !s.academic_eligible) {
+                    selected.remove(pos);
+                }
+            }
+            selected.extend(extras);
+        }
+        return selected.into_iter().map(|s| s.cand).collect();
     }
 
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| (b.1 as i32 + b.2 * 2 + b.3).cmp(&(a.1 as i32 + a.2 * 2 + a.3)))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| a.4.cmp(&b.4))
-    });
+    if scored.iter().any(|s| s.total_score >= 1) {
+        scored.retain(|s| s.total_score >= 1);
+    }
+    scored.sort_by(cmp_scored);
     scored
         .into_iter()
         .take(max_sources)
-        .map(|(_, _, _, _, _, cand)| cand)
+        .map(|s| s.cand)
         .collect()
 }
 
@@ -3331,7 +3405,7 @@ async fn run_deep(
                 initial_domain,
                 &queries,
                 engines,
-                4,
+                DEEP_SOURCES_PER_CHAPTER,
                 &mut global_seen,
             )
             .await;
@@ -5339,6 +5413,276 @@ mod tests {
             1,
             "entity-less academic systems topic should retain relevant arXiv paper"
         );
+    }
+
+    #[test]
+    fn test_rank_and_filter_reserves_academic_slots_on_brand_anchored_prompt() {
+        let topic = "OpenZFS ARC eviction policy and stochastic queueing models for NVMe scheduling";
+        let openzfs_docs: Vec<(usize, SearchCandidate)> = (0..5)
+            .map(|i| {
+                (
+                    i,
+                    SearchCandidate {
+                        canonical_url: format!(
+                            "https://openzfs.github.io/openzfs-docs/Performance/arc-doc-{i}.html"
+                        ),
+                        title: format!("OpenZFS ARC Eviction Policy Tuning Guide {i}"),
+                        snippet: "OpenZFS ZFS ARC eviction policy and NVMe scheduling tuning."
+                            .to_string(),
+                        provider: Some("searxng".to_string()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+
+        let openalex_paper = (
+            10,
+            SearchCandidate {
+                canonical_url: "https://dl.acm.org/doi/10.1145/3552326.3587451".to_string(),
+                title: "Stochastic Queueing Models for Adaptive Cache Eviction Policy".to_string(),
+                snippet: "Analyzes stochastic queueing models and eviction policy scheduling."
+                    .to_string(),
+                provider: Some("openalex".to_string()),
+                citation_count: Some(92),
+                doi: Some("10.1145/3552326.3587451".to_string()),
+                ..Default::default()
+            },
+        );
+        let arxiv_paper = (
+            11,
+            SearchCandidate {
+                canonical_url: "https://arxiv.org/abs/2402.09123".to_string(),
+                title: "Queueing Models and Eviction Scheduling Under Stochastic Arrivals"
+                    .to_string(),
+                snippet: "Derives stochastic queueing models for eviction scheduling policies."
+                    .to_string(),
+                provider: Some("arxiv".to_string()),
+                ..Default::default()
+            },
+        );
+        let low_score_openalex = (
+            12,
+            SearchCandidate {
+                canonical_url: "https://doi.org/10.1000/low-score-paper".to_string(),
+                title: "Queueing Theory Primer".to_string(),
+                snippet: "Basic stochastic introduction.".to_string(),
+                provider: Some("openalex".to_string()),
+                citation_count: Some(500),
+                doi: Some("10.1000/low-score-paper".to_string()),
+                ..Default::default()
+            },
+        );
+        let generic_blog = (
+            13,
+            SearchCandidate {
+                canonical_url: "https://example.com/stochastic-queueing-eviction-models".to_string(),
+                title: "Stochastic Queueing Models and Eviction Policy Scheduling".to_string(),
+                snippet: "Blog post about stochastic queueing models and eviction policy."
+                    .to_string(),
+                provider: Some("searxng".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let mut all_cands = openzfs_docs.clone();
+        all_cands.push(openalex_paper.clone());
+        all_cands.push(arxiv_paper.clone());
+        all_cands.push(low_score_openalex.clone());
+        all_cands.push(generic_blog.clone());
+
+        // max_sources = 5 -> reserves 2 peer-reviewed academic slots alongside 3 OpenZFS docs.
+        let out5 = rank_and_filter_candidates(topic, "systems-and-hardware", all_cands.clone(), 5);
+        assert_eq!(out5.len(), 5);
+        let urls5: Vec<&str> = out5.iter().map(|c| c.canonical_url.as_str()).collect();
+        assert!(
+            urls5.contains(&"https://dl.acm.org/doi/10.1145/3552326.3587451"),
+            "OpenAlex paper (total_score >= 3) must be reserved: {urls5:?}"
+        );
+        assert!(
+            urls5.contains(&"https://arxiv.org/abs/2402.09123"),
+            "arXiv paper (total_score >= 3) must be reserved: {urls5:?}"
+        );
+        assert!(
+            !urls5.contains(&"https://doi.org/10.1000/low-score-paper"),
+            "low-score academic paper (total_score < 3) must NOT be reserved: {urls5:?}"
+        );
+        assert!(
+            !urls5.contains(&"https://example.com/stochastic-queueing-eviction-models"),
+            "non-academic blog without entity hit must NOT take reserved slot: {urls5:?}"
+        );
+        let brand_count = out5
+            .iter()
+            .filter(|c| c.canonical_url.contains("openzfs.github.io"))
+            .count();
+        assert_eq!(brand_count, 3, "should retain 3 brand-anchored docs + 2 academic slots");
+
+        // max_sources = 3 -> reserves 1 peer-reviewed academic slot alongside 2 OpenZFS docs.
+        let out3 = rank_and_filter_candidates(topic, "systems-and-hardware", all_cands, 3);
+        assert_eq!(out3.len(), 3);
+        let acad_count3 = out3
+            .iter()
+            .filter(|c| matches!(c.provider.as_deref(), Some("openalex" | "arxiv")))
+            .count();
+        assert_eq!(acad_count3, 1, "max_sources=3 should reserve exactly 1 academic slot");
+
+        // Low-score academic papers (< 3) alone must NOT displace brand docs.
+        let mut only_low = openzfs_docs.clone();
+        only_low.push(low_score_openalex);
+        only_low.push(generic_blog);
+        let out_low = rank_and_filter_candidates(topic, "systems-and-hardware", only_low, 5);
+        assert_eq!(out_low.len(), 5);
+        assert!(
+            out_low
+                .iter()
+                .all(|c| c.canonical_url.contains("openzfs.github.io")),
+            "low-score academic paper must not displace brand docs"
+        );
+
+        // When a brand-matching OpenAlex paper already occupies 1 slot, only 1 extra academic
+        // slot is reserved (2 academic + 3 brand total, never 3 academic).
+        let brand_openalex = (
+            14,
+            SearchCandidate {
+                canonical_url: "https://dl.acm.org/doi/10.1145/3600000.3600001".to_string(),
+                title: "OpenZFS ARC Eviction Policy and Stochastic Queueing Models".to_string(),
+                snippet: "OpenZFS ZFS ARC NVMe stochastic queueing scheduling study.".to_string(),
+                provider: Some("openalex".to_string()),
+                citation_count: Some(120),
+                doi: Some("10.1145/3600000.3600001".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut mixed = openzfs_docs;
+        mixed.push(brand_openalex);
+        mixed.push(openalex_paper);
+        mixed.push(arxiv_paper);
+        let out_mixed = rank_and_filter_candidates(topic, "systems-and-hardware", mixed, 5);
+        assert_eq!(out_mixed.len(), 5);
+        let acad_mixed = out_mixed
+            .iter()
+            .filter(|c| matches!(c.provider.as_deref(), Some("openalex" | "arxiv")))
+            .count();
+        assert_eq!(acad_mixed, 2, "should cap total reserved academic slots at 2");
+        assert!(
+            out_mixed
+                .iter()
+                .any(|c| c.canonical_url == "https://dl.acm.org/doi/10.1145/3600000.3600001"),
+            "brand-matching OpenAlex paper must be retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deep_per_chapter_cap_five_yields_15_distinct_sources() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let search_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc_srv = Arc::clone(&search_calls);
+
+        let b_srv = base.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = b_srv.clone();
+                let sc = Arc::clone(&sc_srv);
+                tokio::spawn(async move {
+                    let Some((_method, target, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if target.starts_with("/primary/v1/chat/completions") {
+                        let content = make_long_prose("Chapter findings:", &[1, 2, 3]);
+                        let resp = json!({
+                            "choices": [{"message": {"content": content}}]
+                        });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/fast/v1/chat/completions") {
+                        let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let prompt = req_json
+                            .pointer("/messages/1/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let content = if prompt.contains("chapter titles") {
+                            json!(["Architecture", "Queueing Models", "Benchmarks"]).to_string()
+                        } else if prompt.contains("Executive Summary") {
+                            "Executive summary [1] [2] [3].".to_string()
+                        } else if prompt.contains("search queries") {
+                            json!(["openzfs queueing q1"]).to_string()
+                        } else {
+                            "- Compressed evidence [1] [2].".to_string()
+                        };
+                        let resp = json!({
+                            "choices": [{"message": {"content": content}}]
+                        });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/search") {
+                        let call_id = sc.fetch_add(1, Ordering::Relaxed);
+                        let results: Vec<Value> = (0..6)
+                            .map(|k| {
+                                json!({
+                                    "url": format!("{b}/paper/ch{call_id}-src{k}"),
+                                    "title": format!("OpenZFS Queueing Study {call_id}-{k}"),
+                                    "content": "OpenZFS ARC stochastic queueing models."
+                                })
+                            })
+                            .collect();
+                        let resp = json!({ "results": results });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/paper/") {
+                        let html = format!(
+                            "<html><body><article>Technical content for {target}</article></body></html>"
+                        );
+                        write_http_response(&mut stream, "text/html", &html).await;
+                    } else {
+                        write_http_response(&mut stream, "text/plain", "not found").await;
+                    }
+                });
+            }
+        });
+
+        let vault = temp_vault_dir("deep-cap5");
+        let cfg = Config {
+            fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+            fast_model: "mock-fast".into(),
+            primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+            primary_model: "mock-primary".into(),
+            router_url: None,
+            router_api_key: None,
+            status_path: vault.join("research_rs_live.json"),
+            history_path: vault.join("research_rs_history.json"),
+            searxng_url: base.clone(),
+            offline_wiki_url: base.clone(),
+            wiki_api_url: format!("{base}/api/search"),
+            atlas_dir: vault.clone(),
+            max_repair_chapters: DEFAULT_MAX_REPAIR_CHAPTERS,
+            repair_concurrency: DEFAULT_REPAIR_CONCURRENCY,
+        };
+
+        let client = build_http_client();
+        let out = run_deep(
+            &client,
+            &cfg,
+            "OpenZFS ARC stochastic queueing models",
+            None,
+            &vault,
+            3,
+            Some("deep-cap5-1"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        // 3 chapters * 5 sources/chapter = 15 distinct primary sources (12-15 target range).
+        assert_eq!(out.unique_urls, 15, "expected 3 chapters * 5 sources = 15");
     }
 
     #[tokio::test]

@@ -485,6 +485,7 @@ struct BriefOutput {
     tier: u8,
     elapsed_ms: u64,
     question: String,
+    domain: String,
     queries: Vec<String>,
     sources: Vec<Source>,
     brief_markdown: String,
@@ -2037,6 +2038,444 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+const DRAFT_NEGATION_MARKERS: &[&str] = &[
+    "is unsupported",
+    "are unsupported",
+    "unsupported and removed",
+    "remains unsupported",
+    "not supported",
+    "no verified source",
+    "no source supports",
+    "no sources support",
+    "no source verifies",
+    "no evidence supports",
+    "no evidence for",
+    "do not support",
+    "does not support",
+    "do not report",
+    "does not report",
+    "do not provide",
+    "does not provide",
+    "do not specify",
+    "does not specify",
+    "do not establish",
+    "does not establish",
+    "do not confirm",
+    "does not confirm",
+    "do not contain",
+    "does not contain",
+    "do not include",
+    "does not include",
+    "not established",
+    "unestablished",
+    "not verified",
+    "remains unverified",
+    "unverified",
+    "unsubstantiated",
+    "not backed by",
+    "neither verified",
+    "not present in",
+    "absent from",
+    "retracted",
+    "and removed",
+    "is removed",
+    "are removed",
+    "was removed",
+    "were removed",
+    "no empirical",
+    "no measured",
+    "no benchmark",
+    "no numerical",
+    "no quantitative",
+    "cannot establish",
+    "cannot be verified",
+    "cannot be inferred",
+    "should not be inferred",
+    "do not attribute",
+    "lacks verifiable",
+    "lack verifiable",
+    "provides no",
+    "provide no",
+    "reports no",
+    "report no",
+    "supplies no",
+    "supply no",
+    "without numerical",
+    "without measured",
+];
+
+fn normalize_caveat_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch == '*' || ch == '_' || ch == '`' {
+            continue;
+        }
+        let mapped = match ch {
+            '×' => 'x',
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            c => c.to_ascii_lowercase(),
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn extract_quoted_spans(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| match c {
+            '’' | '‘' => '\'',
+            '“' | '”' => '"',
+            other => other,
+        })
+        .collect();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_open_double = ch == '"';
+        let is_open_single = ch == '\'' && (i == 0 || !chars[i - 1].is_ascii_alphanumeric());
+        if is_open_double || is_open_single {
+            let quote = ch;
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() {
+                if chars[j] == quote {
+                    let valid_close = quote == '"'
+                        || j + 1 >= chars.len()
+                        || !chars[j + 1].is_ascii_alphanumeric();
+                    if valid_close {
+                        let raw: String = chars[start..j].iter().collect();
+                        let norm = normalize_caveat_text(&raw);
+                        if norm.len() >= 2 && norm.chars().any(|c| c.is_ascii_alphanumeric()) {
+                            spans.push(norm);
+                        }
+                        i = j + 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if j >= chars.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn extract_metric_anchors(text: &str) -> Vec<String> {
+    const UNITS: &[&str] = &[
+        "ms", "us", "ns", "s", "sec", "gb", "gib", "mb", "mib", "kb", "kib", "tb", "tib", "w",
+        "mw", "ghz", "mhz", "khz", "hz", "fps", "tops", "tflops", "gflops", "tok/s", "tokens/s",
+        "gb/s", "mb/s", "iops", "x", "b", "m", "k",
+    ];
+    let mut stripped = String::with_capacity(text.len());
+    let mut in_brackets = false;
+    for ch in text.chars() {
+        match ch {
+            '[' => {
+                in_brackets = true;
+                stripped.push(' ');
+            }
+            ']' => {
+                in_brackets = false;
+                stripped.push(' ');
+            }
+            _ if !in_brackets => stripped.push(ch),
+            _ => {}
+        }
+    }
+    let norm = normalize_caveat_text(&stripped);
+    let raw_tokens: Vec<&str> = norm
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '%' && c != '.' && c != '/')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut anchors = Vec::new();
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i];
+        if tok.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let has_pct_or_dec = tok.contains('%') || tok.contains('.');
+            let num_end = tok
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(tok.len());
+            let suffix = &tok[num_end..];
+            if has_pct_or_dec || (!suffix.is_empty() && UNITS.contains(&suffix)) {
+                if !anchors.iter().any(|a| a == tok) {
+                    anchors.push(tok.to_string());
+                }
+            } else if i + 1 < raw_tokens.len() && UNITS.contains(&raw_tokens[i + 1]) {
+                let combined = format!("{tok} {}", raw_tokens[i + 1]);
+                if !anchors.iter().any(|a| a == &combined) {
+                    anchors.push(combined);
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    anchors
+}
+
+fn contains_boundary_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hbytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    let start_alnum = nbytes.first().is_some_and(u8::is_ascii_alphanumeric);
+    let end_alnum = nbytes.last().is_some_and(u8::is_ascii_alphanumeric);
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let left_ok = !start_alnum || pos == 0 || !hbytes[pos - 1].is_ascii_alphanumeric();
+        let after = pos + nbytes.len();
+        let right_ok =
+            !end_alnum || after >= hbytes.len() || !hbytes[after].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = pos + 1;
+    }
+    false
+}
+
+fn split_draft_clauses(draft: &str) -> Vec<String> {
+    const CONTRAST_SPLITS: &[&str] = &[
+        ", but ",
+        ", while ",
+        ", whereas ",
+        ", however ",
+        ", although ",
+        ", though ",
+    ];
+    let mut clauses = Vec::new();
+    for raw_line in draft.lines() {
+        let line = normalize_caveat_text(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        for cell in line.split(['|', ';', '!', '?']) {
+            let bytes = cell.as_bytes();
+            let mut seg_start = 0usize;
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                if bytes[idx] == b'.'
+                    && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace())
+                {
+                    let seg = cell[seg_start..idx].trim();
+                    if !seg.is_empty() {
+                        push_contrast_split_clauses(seg, CONTRAST_SPLITS, &mut clauses);
+                    }
+                    seg_start = idx + 1;
+                }
+                idx += 1;
+            }
+            if seg_start < bytes.len() {
+                let seg = cell[seg_start..].trim();
+                if !seg.is_empty() {
+                    push_contrast_split_clauses(seg, CONTRAST_SPLITS, &mut clauses);
+                }
+            }
+        }
+    }
+    clauses
+}
+
+fn push_contrast_split_clauses(seg: &str, splits: &[&str], out: &mut Vec<String>) {
+    let mut parts = vec![seg.to_string()];
+    for delim in splits {
+        let mut next = Vec::new();
+        for p in parts {
+            for piece in p.split(delim) {
+                let trimmed = piece.trim();
+                if !trimmed.is_empty() {
+                    next.push(trimmed.to_string());
+                }
+            }
+        }
+        parts = next;
+    }
+    out.extend(parts);
+}
+
+fn is_negated_caveat_clause(clause: &str) -> bool {
+    DRAFT_NEGATION_MARKERS.iter().any(|m| clause.contains(m))
+}
+
+fn is_negated_caveat_critique_line(issue: &str, low: &str) -> bool {
+    const CAVEAT_OVERRIDE_MARKERS: &[&str] = &[
+        "however",
+        " but ",
+        "although",
+        "whereas",
+        " yet ",
+        " while ",
+        " when ",
+        "despite",
+        "contradict",
+        "incorrectly",
+        "inaccurately",
+        "falsely",
+        "wrongly",
+        "misattribut",
+        "still claims",
+        "still asserts",
+        "still cites",
+        "still states",
+        "nonetheless",
+        "actually",
+    ];
+    if CAVEAT_OVERRIDE_MARKERS.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+
+    // Pattern 1: Critic explicitly quotes a retracted/negated caveat span as an issue.
+    if extract_quoted_spans(issue)
+        .iter()
+        .any(|span| is_negated_caveat_clause(span))
+    {
+        return true;
+    }
+
+    // Pattern 2: Critic paraphrases a draft-attributed explicit negation/retraction caveat.
+    const DRAFT_ATTRIB_MARKERS: &[&str] = &[
+        "draft states",
+        "draft notes",
+        "draft writes",
+        "draft says",
+        "draft explicitly",
+        "draft acknowledges",
+        "draft admits",
+        "draft clarifies",
+        "draft caveats",
+        "draft disclaims",
+        "draft retracts",
+        "synthesis states",
+        "synthesis notes",
+        "synthesis explicitly",
+        "text states",
+        "text notes",
+        "chapter states",
+        "summary states",
+        "report states",
+        "report notes",
+    ];
+    const STANDALONE_NEGATED_CAVEAT_MARKERS: &[&str] = &[
+        "is unsupported",
+        "are unsupported",
+        "unsupported and removed",
+        "remains unsupported",
+        "no verified source",
+        "no source supports",
+        "no sources support",
+        "not supported by",
+        "not established by",
+        "not verified by",
+        "remains unverified",
+        "remains unestablished",
+        "do not support",
+        "does not support",
+        "do not report",
+        "does not report",
+        "do not provide",
+        "does not provide",
+        "do not establish",
+        "does not establish",
+        "cannot establish",
+        "cannot be verified",
+        "retracted",
+        "removed as unsupported",
+        "excerpts do not",
+        "sources do not",
+    ];
+    DRAFT_ATTRIB_MARKERS.iter().any(|m| low.contains(m))
+        && STANDALONE_NEGATED_CAVEAT_MARKERS
+            .iter()
+            .any(|m| low.contains(m))
+}
+
+fn is_draft_negated_caveat_false_positive(draft: &str, issue: &str) -> bool {
+    let low = format!(" {} ", normalize_caveat_text(issue));
+    const EXCLUSION_MARKERS: &[&str] = &[
+        "contradict",
+        "instead of",
+        "misattribut",
+        "confuses",
+        "conflates",
+    ];
+    if EXCLUSION_MARKERS.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+    const FABRICATION_ACCUSATION_MARKERS: &[&str] = &[
+        "fabricat",
+        "invent",
+        "hallucinat",
+        "unsupported",
+        "not present",
+        "not found",
+        "not in any excerpt",
+        "not in excerpt",
+        "not in provided",
+        "not mentioned",
+        "unverified",
+        "unsubstantiated",
+        "no numerical",
+        "no measured",
+        "without numerical",
+        "without evidence",
+        "no such data",
+        "not supported",
+    ];
+    if !FABRICATION_ACCUSATION_MARKERS
+        .iter()
+        .any(|m| low.contains(m))
+    {
+        return false;
+    }
+
+    let clauses = split_draft_clauses(draft);
+    if clauses.is_empty() {
+        return false;
+    }
+
+    let quoted = extract_quoted_spans(issue);
+    let quoted_matched: Vec<&String> = clauses
+        .iter()
+        .filter(|cl| quoted.iter().any(|a| contains_boundary_token(cl, a)))
+        .collect();
+    if !quoted_matched.is_empty() {
+        return quoted_matched.iter().all(|cl| is_negated_caveat_clause(cl));
+    }
+
+    let metrics = extract_metric_anchors(issue);
+    let metric_matched: Vec<&String> = clauses
+        .iter()
+        .filter(|cl| metrics.iter().any(|a| contains_boundary_token(cl, a)))
+        .collect();
+    if metric_matched.is_empty() {
+        return false;
+    }
+    metric_matched.iter().all(|cl| is_negated_caveat_clause(cl))
+}
+
 fn is_non_defect_critique_line(issue: &str) -> bool {
     let low = format!(" {} ", issue.trim().to_ascii_lowercase());
     if low.trim().is_empty() {
@@ -2058,6 +2497,10 @@ fn is_non_defect_critique_line(issue: &str) -> bool {
     if !CONTRAST_MARKERS.iter().any(|m| low.contains(m))
         && ZERO_DEFECT_MARKERS.iter().any(|m| low.contains(m))
     {
+        return true;
+    }
+
+    if is_negated_caveat_critique_line(issue, &low) {
         return true;
     }
 
@@ -2177,12 +2620,15 @@ fn is_non_defect_critique_line(issue: &str) -> bool {
     CONFIRMING_MARKERS.iter().any(|m| low.contains(m))
 }
 
-fn dedup_issues(raw_issues: impl IntoIterator<Item = String>) -> Vec<String> {
+fn dedup_issues(raw_issues: impl IntoIterator<Item = String>, draft: Option<&str>) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for item in raw_issues {
         let trimmed = item.trim();
-        if trimmed.is_empty() || is_non_defect_critique_line(trimmed) {
+        if trimmed.is_empty()
+            || is_non_defect_critique_line(trimmed)
+            || draft.is_some_and(|d| is_draft_negated_caveat_false_positive(d, trimmed))
+        {
             continue;
         }
         let key = trimmed.to_ascii_lowercase();
@@ -2196,7 +2642,7 @@ fn dedup_issues(raw_issues: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn recover_truncated_critique(cleaned: &str) -> Option<CritiqueReport> {
+fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<CritiqueReport> {
     if !cleaned.contains("\"passed\"") {
         return None;
     }
@@ -2251,7 +2697,7 @@ fn recover_truncated_critique(cleaned: &str) -> Option<CritiqueReport> {
     }
 
     let had_raw_issues = extracted.iter().any(|s| !s.trim().is_empty());
-    let issues = dedup_issues(extracted);
+    let issues = dedup_issues(extracted, draft);
     let effective_passed = if had_raw_issues && issues.is_empty() {
         true
     } else {
@@ -2269,7 +2715,12 @@ fn recover_truncated_critique(cleaned: &str) -> Option<CritiqueReport> {
     })
 }
 
+#[cfg(test)]
 fn parse_critique_response(raw: &str) -> CritiqueReport {
+    parse_critique_response_with_draft(raw, None)
+}
+
+fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> CritiqueReport {
     let no_think = strip_think_blocks(raw);
     let cleaned = strip_code_fence(no_think.trim()).trim();
 
@@ -2284,7 +2735,7 @@ fn parse_critique_response(raw: &str) -> CritiqueReport {
     });
 
     let Some(val) = parsed else {
-        if let Some(recovered) = recover_truncated_critique(cleaned) {
+        if let Some(recovered) = recover_truncated_critique(cleaned, draft) {
             return recovered;
         }
         return CritiqueReport {
@@ -2303,7 +2754,7 @@ fn parse_critique_response(raw: &str) -> CritiqueReport {
         .map(|s| s.to_string())
         .collect();
     let had_raw_issues = raw_issues.iter().any(|s| !s.trim().is_empty());
-    let issues = dedup_issues(raw_issues);
+    let issues = dedup_issues(raw_issues, draft);
 
     let raw_passed = val
         .get("passed")
@@ -2534,10 +2985,10 @@ async fn run_blind_critique(
     let sources_trunc = build_budgeted_source_excerpts(sources, 14000);
 
     let prompt = format!(
-        "[Critique] {short_topic}\nTopic: {topic}\nDraft Synthesis:\n{draft_trunc}\n\nRaw Numbered Source Excerpts:\n{sources_trunc}\n\nReturn JSON with AT MOST 5 concise distinct issues."
+        "[Critique] {short_topic}\nTopic: {topic}\nDraft Synthesis:\n{draft_trunc}\n\nRaw Numbered Source Excerpts:\n{sources_trunc}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues."
     );
     match call_fast_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 450).await {
-        Ok(raw) => parse_critique_response(&raw),
+        Ok(raw) => parse_critique_response_with_draft(&raw, Some(synthesis_body)),
         Err(err) => CritiqueReport {
             passed: true,
             issues: Vec::new(),
@@ -2848,6 +3299,7 @@ async fn run_brief(
     cfg: &Config,
     question: &str,
     max_sources: usize,
+    domain_override: Option<&'static str>,
     enable_critique: bool,
     enable_novelty: bool,
 ) -> BriefOutput {
@@ -2868,7 +3320,7 @@ async fn run_brief(
         planned
     };
 
-    let brief_domain = route_domain(question, "");
+    let brief_domain = resolve_domain(domain_override, question, "");
     let engines = select_search_engines(question, brief_domain);
     let mut seen_urls = HashSet::new();
     let fed_cfg = FederatedConfig::from_env_for(&cfg.searxng_url);
@@ -2937,6 +3389,7 @@ async fn run_brief(
         tier: 1,
         elapsed_ms: start.elapsed().as_millis() as u64,
         question: question.to_string(),
+        domain: brief_domain.to_string(),
         queries,
         sources,
         brief_markdown,
@@ -2945,6 +3398,34 @@ async fn run_brief(
         novelty,
         retrieval_stats: Some(retrieval_stats),
     }
+}
+
+const KNOWN_ATLAS_DOMAINS: &[&str] = &[
+    "agentic-engineering",
+    "ai-and-ml",
+    "security-and-re",
+    "networking-and-protocols",
+    "systems-and-hardware",
+    "cad-and-robotics",
+    "math-and-simulations",
+];
+
+fn validate_atlas_domain(raw: &str) -> Result<&'static str, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    KNOWN_ATLAS_DOMAINS
+        .iter()
+        .copied()
+        .find(|&slug| slug == norm)
+        .ok_or_else(|| {
+            format!(
+                "invalid --domain value '{raw}' (expected one of: {})",
+                KNOWN_ATLAS_DOMAINS.join(", ")
+            )
+        })
+}
+
+fn resolve_domain(domain_override: Option<&'static str>, topic: &str, text: &str) -> &'static str {
+    domain_override.unwrap_or_else(|| route_domain(topic, text))
 }
 
 fn route_domain(topic: &str, text: &str) -> &'static str {
@@ -3627,6 +4108,7 @@ async fn run_deep(
     project: Option<&str>,
     vault: &Path,
     sections_count: usize,
+    domain_override: Option<&'static str>,
     job_id_override: Option<&str>,
     label: Option<&str>,
     source: Option<&str>,
@@ -3678,7 +4160,7 @@ async fn run_deep(
     };
     let total_sections = sections.len();
 
-    let initial_domain = route_domain(topic, "");
+    let initial_domain = resolve_domain(domain_override, topic, "");
     let engines = select_search_engines(topic, initial_domain);
 
     // 2. Pipeline evidence gathering (RTX 2060 + SearXNG/HTTP) with chapter synthesis (RTX 4060 Ti).
@@ -3924,7 +4406,7 @@ async fn run_deep(
     // Evaluate core quality strictly BEFORE appending audit/novelty sections.
     let mut quality = evaluate_report_quality(&core_body, unique_urls);
 
-    let domain = route_domain(topic, &core_body);
+    let domain = resolve_domain(domain_override, topic, &core_body);
     let ymd = current_utc_ymd();
     let year = &ymd[..4];
     let hex8 = hash_8hex(topic);
@@ -4339,8 +4821,8 @@ fn print_help() {
         "research-rs — Multi-tier grounded research CLI\n\
          Usage:\n\
            research-rs ground <query> [--limit N] [--json]\n\
-           research-rs brief <question> [--max-sources 6] [--critique] [--novelty-diff] [--json]\n\
-           research-rs deep <topic> [--project <slug>] [--vault <dir>] [--sections 3] [--max-repair-chapters 3] [--repair-concurrency 1] [--job-id <id>] [--label <label>] [--source <source>] [--critique] [--novelty-diff] [--json]\n\
+           research-rs brief <question> [--max-sources 6] [--domain <slug>] [--critique] [--novelty-diff] [--json]\n\
+           research-rs deep <topic> [--project <slug>] [--vault <dir>] [--sections 3] [--domain <slug>] [--max-repair-chapters 3] [--repair-concurrency 1] [--job-id <id>] [--label <label>] [--source <source>] [--critique] [--novelty-diff] [--json]\n\
            research-rs cite <note_path> [--format bibtex|apa|ieee] [--json]"
     );
 }
@@ -4545,9 +5027,11 @@ async fn cmd_ground(cfg: &Config, args: &[String]) {
     }
 }
 
+#[derive(Debug)]
 struct BriefArgs {
     question: String,
     max_sources: usize,
+    domain: Option<&'static str>,
     enable_critique: bool,
     enable_novelty: bool,
     as_json: bool,
@@ -4556,6 +5040,7 @@ struct BriefArgs {
 fn parse_brief_args(args: &[String]) -> Result<Option<BriefArgs>, String> {
     let mut question_parts = Vec::new();
     let mut max_sources = 6usize;
+    let mut domain: Option<&'static str> = None;
     let mut enable_critique = false;
     let mut enable_novelty = false;
     let mut as_json = false;
@@ -4575,6 +5060,18 @@ fn parse_brief_args(args: &[String]) -> Result<Option<BriefArgs>, String> {
             "--max-sources" if i + 1 < args.len() => {
                 max_sources = args[i + 1].parse::<usize>().unwrap_or(6).clamp(1, 20);
                 i += 2;
+            }
+            "--domain" => {
+                let Some(raw) = args.get(i + 1) else {
+                    return Err("missing value for --domain".to_string());
+                };
+                domain = Some(validate_atlas_domain(raw)?);
+                i += 2;
+            }
+            s if s.starts_with("--domain=") => {
+                let raw = &s["--domain=".len()..];
+                domain = Some(validate_atlas_domain(raw)?);
+                i += 1;
             }
             "--critique" => {
                 enable_critique = true;
@@ -4604,6 +5101,7 @@ fn parse_brief_args(args: &[String]) -> Result<Option<BriefArgs>, String> {
     Ok(Some(BriefArgs {
         question,
         max_sources,
+        domain,
         enable_critique,
         enable_novelty,
         as_json,
@@ -4624,6 +5122,7 @@ async fn cmd_brief(cfg: &Config, args: &[String]) {
     };
     let question = parsed.question;
     let max_sources = parsed.max_sources;
+    let domain = parsed.domain;
     let enable_critique = parsed.enable_critique;
     let enable_novelty = parsed.enable_novelty;
     let as_json = parsed.as_json;
@@ -4634,6 +5133,7 @@ async fn cmd_brief(cfg: &Config, args: &[String]) {
         cfg,
         &question,
         max_sources,
+        domain,
         enable_critique,
         enable_novelty,
     )
@@ -4658,11 +5158,13 @@ async fn cmd_brief(cfg: &Config, args: &[String]) {
     }
 }
 
+#[derive(Debug)]
 struct DeepArgs {
     topic: String,
     project: Option<String>,
     vault: PathBuf,
     sections: usize,
+    domain: Option<&'static str>,
     max_repair_chapters: usize,
     repair_concurrency: usize,
     job_id: Option<String>,
@@ -4678,6 +5180,7 @@ fn parse_deep_args(args: &[String], cfg: &Config) -> Result<Option<DeepArgs>, St
     let mut project: Option<String> = None;
     let mut vault = cfg.atlas_dir.clone();
     let mut sections = 3usize;
+    let mut domain: Option<&'static str> = None;
     let mut max_repair_chapters = cfg.max_repair_chapters;
     let mut repair_concurrency = cfg.repair_concurrency.clamp(1, MAX_REPAIR_CONCURRENCY);
     let mut job_id: Option<String> = None;
@@ -4710,6 +5213,18 @@ fn parse_deep_args(args: &[String], cfg: &Config) -> Result<Option<DeepArgs>, St
             "--sections" if i + 1 < args.len() => {
                 sections = args[i + 1].parse::<usize>().unwrap_or(3).clamp(1, 8);
                 i += 2;
+            }
+            "--domain" => {
+                let Some(raw) = args.get(i + 1) else {
+                    return Err("missing value for --domain".to_string());
+                };
+                domain = Some(validate_atlas_domain(raw)?);
+                i += 2;
+            }
+            s if s.starts_with("--domain=") => {
+                let raw = &s["--domain=".len()..];
+                domain = Some(validate_atlas_domain(raw)?);
+                i += 1;
             }
             "--max-repair-chapters" => {
                 let Some(raw) = args.get(i + 1) else {
@@ -4774,6 +5289,7 @@ fn parse_deep_args(args: &[String], cfg: &Config) -> Result<Option<DeepArgs>, St
         project,
         vault,
         sections,
+        domain,
         max_repair_chapters,
         repair_concurrency,
         job_id,
@@ -4809,6 +5325,7 @@ async fn cmd_deep(cfg: &Config, args: &[String]) {
         parsed.project.as_deref(),
         &parsed.vault,
         parsed.sections,
+        parsed.domain,
         parsed.job_id.as_deref(),
         parsed.label.as_deref(),
         parsed.source.as_deref(),
@@ -5067,6 +5584,7 @@ mod tests {
             &cfg,
             "How does Tokio compare to io_uring?",
             6,
+            None,
             false,
             false,
         )
@@ -5221,6 +5739,7 @@ mod tests {
             Some("dual-gpu-llm"),
             &vault,
             3,
+            None,
             Some("deep-custom-1"),
             Some("Dual GPU Run"),
             Some("dashboard"),
@@ -6372,6 +6891,7 @@ mod tests {
             None,
             &vault,
             3,
+            None,
             Some("deep-cap5-1"),
             None,
             None,
@@ -6488,6 +7008,7 @@ mod tests {
             None,
             &vault,
             3,
+            None,
             Some("deep-xch-budget-1"),
             None,
             None,
@@ -6899,6 +7420,7 @@ mod tests {
             &cfg,
             "How does Tokio compare to io_uring?",
             6,
+            None,
             true,
             true,
         )
@@ -8071,6 +8593,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             None,
             &vault,
             2,
+            None,
             Some("chap-repair-1"),
             None,
             None,
@@ -8269,6 +8792,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             None,
             &vault,
             2,
+            None,
             Some("draft-run-1"),
             None,
             None,
@@ -8314,6 +8838,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             None,
             &vault,
             2,
+            None,
             Some("verified-run-2"),
             None,
             None,
@@ -8867,6 +9392,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             None,
             &vault,
             3,
+            None,
             Some(&format!("parallel-repair-{concurrency}")),
             None,
             None,
@@ -9075,5 +9601,363 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_domain_flag_validation_and_cli_parsing_brief_and_deep() {
+        let cfg = Config::from_sources(Path::new("/tmp"), |_| None, &HashMap::new());
+
+        // Every known Atlas domain slug validates and normalizes cleanly.
+        for slug in KNOWN_ATLAS_DOMAINS {
+            assert_eq!(validate_atlas_domain(slug), Ok(*slug));
+            assert_eq!(
+                validate_atlas_domain(&format!("  {}  ", slug.to_ascii_uppercase())),
+                Ok(*slug)
+            );
+        }
+
+        // Invalid or empty slugs are rejected with an actionable error listing valid slugs.
+        let err = validate_atlas_domain("unknown-bucket").unwrap_err();
+        assert!(err.contains("invalid --domain value 'unknown-bucket'"));
+        assert!(err.contains("agentic-engineering"));
+        assert!(validate_atlas_domain("").is_err());
+
+        // brief: --domain <slug> and --domain=<slug> forms.
+        let brief_ok = parse_brief_args(&[
+            "Linux".into(),
+            "kernel".into(),
+            "--domain".into(),
+            "agentic-engineering".into(),
+            "--json".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(brief_ok.domain, Some("agentic-engineering"));
+
+        let brief_eq = parse_brief_args(&["WireGuard".into(), "--domain=security-and-re".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(brief_eq.domain, Some("security-and-re"));
+
+        assert!(
+            parse_brief_args(&["Topic".into(), "--domain".into()])
+                .unwrap_err()
+                .contains("missing value for --domain")
+        );
+        assert!(
+            parse_brief_args(&["Topic".into(), "--domain".into(), "bogus".into()])
+                .unwrap_err()
+                .contains("invalid --domain value")
+        );
+
+        // deep: --domain <slug> and --domain=<slug> forms.
+        let deep_ok = parse_deep_args(
+            &[
+                "Linux".into(),
+                "ZFS".into(),
+                "--domain".into(),
+                "math-and-simulations".into(),
+            ],
+            &cfg,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(deep_ok.domain, Some("math-and-simulations"));
+
+        let deep_eq = parse_deep_args(&["Topic".into(), "--domain=cad-and-robotics".into()], &cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deep_eq.domain, Some("cad-and-robotics"));
+
+        assert!(
+            parse_deep_args(&["Topic".into(), "--domain".into()], &cfg)
+                .unwrap_err()
+                .contains("missing value for --domain")
+        );
+        assert!(
+            parse_deep_args(
+                &["Topic".into(), "--domain".into(), "invalid-slug".into()],
+                &cfg
+            )
+            .unwrap_err()
+            .contains("invalid --domain value")
+        );
+
+        // resolve_domain prefers explicit override over heuristic routing.
+        assert_eq!(
+            resolve_domain(
+                Some("agentic-engineering"),
+                "Dell R740 Xeon OpenZFS NVMe",
+                "kernel linux pcie"
+            ),
+            "agentic-engineering"
+        );
+        assert_eq!(
+            resolve_domain(None, "Dell R740 Xeon OpenZFS NVMe", "kernel linux pcie"),
+            "systems-and-hardware"
+        );
+    }
+
+    #[test]
+    fn test_negated_caveat_critic_filtering_standalone_and_draft_aware() {
+        // 1. Standalone critic-echoed negated/retracted caveats are filtered out.
+        let standalone = json!({
+            "passed": false,
+            "issues": [
+                "Draft states \"figure 86.2% is unsupported\" in the benchmark table.",
+                "Draft explicitly notes that no verified source supports the 14 GB footprint.",
+                "Synthesis states that the 3.3x speedup figure is unsupported and removed.",
+                "Claim [2] cites unsupported 95% SWE-bench figure.",
+                "Draft states \"no verified source supports 86.2%\" when source [1] explicitly reports 86.2%.",
+                "Draft states 86.2% is unsupported, contradicting source [2] which confirms 86.2%."
+            ],
+            "summary": "Mixed findings."
+        })
+        .to_string();
+        let parsed = parse_critique_response(&standalone);
+        assert!(!parsed.passed);
+        assert_eq!(
+            parsed.issues.len(),
+            3,
+            "expected 3 genuine defects after filtering standalone negated caveats, got: {:?}",
+            parsed.issues
+        );
+        assert!(parsed.issues.iter().any(|s| s.contains("95% SWE-bench")));
+        assert!(parsed.issues.iter().any(|s| s.contains("when source [1]")));
+        assert!(
+            parsed
+                .issues
+                .iter()
+                .any(|s| s.contains("contradicting source [2]"))
+        );
+
+        // 2. Draft-aware filtering catches Wave 11E negation-blind fabrication false positives.
+        let clean_caveated_draft = "\
+# AutoManual vs AutoMem\n\n\
+| Benchmark | Value | Verdict | Source |\n\
+|---|---|---|---|\n\
+| AutoManual ALFWorld | **97.4%** | Reported result; the separate **86.2%** figure is unsupported | [5] |\n\n\
+AutoManual reaches **97.4% on ALFWorld with one demonstration**, but the supplied excerpts do not specify the model used for this result or report the **86.2%** figure [5].\n\
+Accordingly, the previously stated 14 GB FP16 baseline, 7 GB INT8 footprint, and 3.3× speedup are unsupported and removed [2][3].";
+
+        let wave11e_false_positives = json!({
+            "passed": false,
+            "issues": [
+                "Fabricates '86.2%' figure for AutoManual ALFWorld success not present in any excerpt.",
+                "Draft claims '14 GB FP16 baseline' and '7 GB INT8 footprint' are unsupported as excerpts [2][3] only show code structure without numerical results.",
+                "Invents 3.3x speedup figure not present in provided excerpts."
+            ],
+            "summary": "Three unsupported figures."
+        })
+        .to_string();
+        let filtered_clean = parse_critique_response_with_draft(
+            &wave11e_false_positives,
+            Some(clean_caveated_draft),
+        );
+        assert!(
+            filtered_clean.passed,
+            "all negated-caveat false positives must filter to passed=true: {:?}",
+            filtered_clean
+        );
+        assert!(filtered_clean.issues.is_empty());
+
+        // 3. Zero false negatives: positively asserted figures in the same sentence or mixed chapters MUST stay flagged.
+        let positive_flag = json!({
+            "passed": false,
+            "issues": [
+                "Fabricates '97.4%' figure not present in any excerpt."
+            ],
+            "summary": "Unsupported metric."
+        })
+        .to_string();
+        let kept_positive =
+            parse_critique_response_with_draft(&positive_flag, Some(clean_caveated_draft));
+        assert!(!kept_positive.passed);
+        assert_eq!(kept_positive.issues.len(), 1);
+
+        let mixed_draft = "\
+## Chapter 1\n\
+AutoManual achieves **86.2%** on ALFWorld [1].\n\
+## Chapter 2\n\
+The separate **86.2%** figure is unsupported [2].";
+        let mixed_issue = json!({
+            "passed": false,
+            "issues": [
+                "Fabricates '86.2%' figure not present in any excerpt."
+            ],
+            "summary": "Fabricated metric."
+        })
+        .to_string();
+        let kept_mixed = parse_critique_response_with_draft(&mixed_issue, Some(mixed_draft));
+        assert!(
+            !kept_mixed.passed && kept_mixed.issues.len() == 1,
+            "positive occurrence in chapter 1 must prevent filtering even if chapter 2 retracts it"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_brief_and_deep_domain_override_and_negated_caveat_no_demotion() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some((_method, target, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if target.starts_with("/primary/v1/chat/completions") {
+                        let content = make_long_prose(
+                            "Empirical analysis confirms 97.4% accuracy, while the separate **86.2%** figure is unsupported. \
+                             Accordingly, the previously stated 14 GB FP16 baseline and 7 GB INT8 footprint are unsupported and removed. \
+                             No verified source supports the 3.3× speedup claim.",
+                            &[1, 2, 3],
+                        );
+                        let resp = json!({ "choices": [{"message": {"content": content}}] });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/fast/v1/chat/completions") {
+                        let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let prompt = req_json
+                            .pointer("/messages/1/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let content = if prompt.starts_with("[Critique]") {
+                            json!({
+                                "passed": false,
+                                "issues": [
+                                    "Fabricates '86.2%' figure not present in any excerpt.",
+                                    "Draft claims '14 GB FP16 baseline' and '7 GB INT8 footprint' are unsupported as excerpts provide no numerical results.",
+                                    "Draft explicitly notes that no verified source supports the 3.3x speedup claim."
+                                ],
+                                "summary": "Three negation-blind flags."
+                            })
+                            .to_string()
+                        } else if prompt.contains("chapter titles") {
+                            json!(["Architecture", "Evaluation"]).to_string()
+                        } else if prompt.contains("Executive Summary") {
+                            "Summary confirms 97.4% result [1][2]; the separate 86.2% figure is unsupported and no verified source supports the 3.3× claim."
+                                .to_string()
+                        } else if prompt.contains("search queries") {
+                            json!(["zfs kernel benchmark q1", "zfs kernel benchmark q2"])
+                                .to_string()
+                        } else if prompt
+                            .contains("concise, technically accurate cited research brief")
+                        {
+                            make_long_prose(
+                                "Brief notes the separate **86.2%** figure is unsupported; the previously stated 14 GB FP16 baseline and 7 GB INT8 footprint are unsupported and removed.",
+                                &[1, 2],
+                            )
+                        } else {
+                            "- Extracted benchmark evidence [1] [2].".to_string()
+                        };
+                        let resp = json!({ "choices": [{"message": {"content": content}}] });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else if target.starts_with("/search") {
+                        let resp = json!({
+                            "results": [
+                                {"url": "https://arxiv.org/abs/2607.01224", "title": "Kernel ZFS Benchmark Study 1", "content": "ZFS kernel evaluation 97.4%."},
+                                {"url": "https://github.com/org/zfs-bench", "title": "Kernel ZFS Benchmark Repo 2", "content": "ZFS kernel harness benchmarks."},
+                                {"url": "https://lwn.net/Articles/999999/", "title": "Kernel ZFS Benchmark Notes 3", "content": "Linux kernel ZFS tuning details."}
+                            ]
+                        });
+                        write_http_response(&mut stream, "application/json", &resp.to_string())
+                            .await;
+                    } else {
+                        write_http_response(&mut stream, "text/plain", "not found").await;
+                    }
+                });
+            }
+        });
+
+        let vault = temp_vault_dir("domain_override_negated_critic");
+        let cfg = Config {
+            fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+            fast_model: "mock-fast".into(),
+            fast_llm_api_key: None,
+            primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+            primary_model: "mock-primary".into(),
+            primary_llm_api_key: None,
+            router_url: None,
+            router_api_key: None,
+            status_path: vault.join("research_rs_live.json"),
+            history_path: vault.join("research_rs_history.json"),
+            searxng_url: base.clone(),
+            offline_wiki_url: base.clone(),
+            wiki_api_url: format!("{base}/api/search"),
+            atlas_dir: vault.clone(),
+            max_repair_chapters: 2,
+            repair_concurrency: 1,
+        };
+        let client = build_http_client();
+
+        // Topic heuristically routes to systems-and-hardware, but --domain overrides to agentic-engineering.
+        let topic = "Linux Kernel OpenZFS NVMe Benchmark";
+        assert_eq!(route_domain(topic, ""), "systems-and-hardware");
+
+        let brief_out = run_brief(
+            &client,
+            &cfg,
+            topic,
+            3,
+            Some("agentic-engineering"),
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(brief_out.domain, "agentic-engineering");
+        let brief_crit = brief_out.critique.expect("brief critique expected");
+        assert!(
+            brief_crit.passed && brief_crit.issues.is_empty(),
+            "negated caveats in brief must not fail critique: {:?}",
+            brief_crit
+        );
+
+        let deep_out = run_deep(
+            &client,
+            &cfg,
+            topic,
+            None,
+            &vault,
+            2,
+            Some("agentic-engineering"),
+            Some("domain-override-1"),
+            None,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(deep_out.domain, "agentic-engineering");
+        assert_eq!(
+            deep_out.quality.status, "verified",
+            "clean dossier with only negated-caveat critic flags must stay verified, not needs_review: {:?}",
+            deep_out.quality
+        );
+        assert!(deep_out.quality.passed);
+        let deep_crit = deep_out.critique.expect("deep critique expected");
+        assert!(deep_crit.passed && deep_crit.issues.is_empty());
+        assert!(
+            deep_out
+                .note_path
+                .contains("20-research-and-literature/agentic-engineering/papers/"),
+            "overridden domain must govern dossier destination: {}",
+            deep_out.note_path
+        );
+        let note_text = fs::read_to_string(&deep_out.note_path).unwrap();
+        let (fm, _) = parse_frontmatter(&note_text);
+        assert_eq!(
+            fm.get("domain").map(String::as_str),
+            Some("agentic-engineering")
+        );
+        let _ = fs::remove_dir_all(&vault);
     }
 }

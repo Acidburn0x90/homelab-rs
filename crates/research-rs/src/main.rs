@@ -2985,17 +2985,21 @@ fn dedup_issues(raw_issues: impl IntoIterator<Item = String>, draft: Option<&str
     out
 }
 
+const CRITIC_FAIL_CLOSED_MARKER: &str =
+    "Critic returned passed: false (defect details filtered or omitted)";
+
 fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<CritiqueReport> {
     if !cleaned.contains("\"passed\"") {
         return None;
     }
-    let passed = if cleaned.contains("\"passed\": false") || cleaned.contains("\"passed\":false") {
-        false
-    } else if cleaned.contains("\"passed\": true") || cleaned.contains("\"passed\":true") {
-        true
-    } else {
-        return None;
-    };
+    let raw_passed =
+        if cleaned.contains("\"passed\": false") || cleaned.contains("\"passed\":false") {
+            false
+        } else if cleaned.contains("\"passed\": true") || cleaned.contains("\"passed\":true") {
+            true
+        } else {
+            return None;
+        };
 
     let mut extracted = Vec::new();
     let mut saw_closing_bracket = false;
@@ -3043,14 +3047,12 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
         }
     }
 
-    let had_raw_issues = extracted.iter().any(|s| !s.trim().is_empty());
-    let issues = dedup_issues(extracted, draft);
+    let mut issues = dedup_issues(extracted, draft);
     let effective_passed =
-        if saw_closing_bracket && !saw_unclosed_item && had_raw_issues && issues.is_empty() {
-            true
-        } else {
-            passed && issues.is_empty()
-        };
+        raw_passed && saw_closing_bracket && !saw_unclosed_item && issues.is_empty();
+    if !raw_passed && issues.is_empty() {
+        issues.push(CRITIC_FAIL_CLOSED_MARKER.to_string());
+    }
     let summary = if effective_passed {
         "Audit passed (response truncated before summary).".to_string()
     } else {
@@ -3120,17 +3122,16 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         })
         .collect();
     let had_raw_issues = raw_issues.iter().any(|s| !s.trim().is_empty());
-    let issues = dedup_issues(raw_issues, draft);
+    let mut issues = dedup_issues(raw_issues, draft);
 
     let raw_passed = val
         .get("passed")
         .and_then(Value::as_bool)
-        .unwrap_or(issues.is_empty());
-    let passed = if had_raw_issues && issues.is_empty() {
-        true
-    } else {
-        raw_passed && issues.is_empty()
-    };
+        .unwrap_or(!had_raw_issues && issues.is_empty());
+    let passed = raw_passed && issues.is_empty();
+    if !passed && issues.is_empty() {
+        issues.push(CRITIC_FAIL_CLOSED_MARKER.to_string());
+    }
 
     let summary = val
         .get("summary")
@@ -8506,9 +8507,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         assert!(parsed.issues.iter().any(|s| s.contains("not consistent")));
         assert!(parsed.issues.iter().any(|s| s.contains("omits thermal")));
 
-        // All confirming / zero-defect observations -> filtered to 0 issues and marked passed.
+        // P1-4 strict monotonicity: confirming notes in `issues` filter to 0 issues when `raw_passed: true`,
+        // whereas explicit `raw_passed: false` must never flip to `passed: true`.
         let all_confirming = json!({
-            "passed": false,
+            "passed": true,
             "issues": [
                 "Claim [1] is consistent with source [1].",
                 "The benchmark matches source [2].",
@@ -8522,7 +8524,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let parsed_ok = parse_critique_response(&all_confirming);
         assert!(
             parsed_ok.passed,
-            "all-confirming critique should pass: {:?}",
+            "all-confirming critique with raw_passed=true should pass: {:?}",
             parsed_ok
         );
         assert!(parsed_ok.issues.is_empty());

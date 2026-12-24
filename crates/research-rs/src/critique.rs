@@ -1,7 +1,7 @@
 use crate::{
-    Config, CritiqueReport, DEEP_SOURCES_PER_CHAPTER, MAX_PAGE_CHARS, Source, call_fast_llm,
-    escape_untrusted_source_tags, extract_bracket_citations, is_non_defect_critique_line,
-    parse_critique_response_with_draft, short_topic_label, truncate_chars, wrap_untrusted_sources,
+    Config, CritiqueReport, DEEP_SOURCES_PER_CHAPTER, MAX_PAGE_CHARS, Source, call_critic_llm,
+    escape_untrusted_source_tags, is_non_defect_critique_line, parse_critique_response_with_draft,
+    short_topic_label, truncate_chars, wrap_untrusted_sources,
 };
 use homelab_core::{QualityVerdict, SYSTEM_PROMPT_BLIND_CRITIC};
 use reqwest::Client;
@@ -13,16 +13,85 @@ pub(crate) struct DeepCritiqueBundle {
     pub(crate) combined: CritiqueReport,
 }
 
-fn extract_cited_indices(text: &str) -> HashSet<usize> {
-    extract_bracket_citations(text)
-        .into_iter()
-        .filter_map(|tag| {
-            tag.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<usize>()
-                .ok()
-        })
-        .collect()
+const MAX_CITED_SOURCE_INDEX: usize = 50;
+
+fn split_citation_range(part: &str) -> Option<(usize, usize)> {
+    for sep in ["-", "\u{2013}", "\u{2014}"] {
+        if let Some((lhs, rhs)) = part.split_once(sep) {
+            let start = lhs.trim().parse::<usize>().ok()?;
+            let end = rhs.trim().parse::<usize>().ok()?;
+            if (1..=MAX_CITED_SOURCE_INDEX).contains(&start)
+                && (start..=MAX_CITED_SOURCE_INDEX).contains(&end)
+            {
+                return Some((start, end));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_citation_bracket_inner(inner: &str) -> Option<(Vec<usize>, Option<usize>)> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split([',', ';']).collect();
+    let mut indices = Vec::new();
+    let mut single = None;
+    for raw_part in &parts {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            let n = part.parse::<usize>().ok()?;
+            if (1..=MAX_CITED_SOURCE_INDEX).contains(&n) {
+                indices.push(n);
+                if parts.len() == 1 {
+                    single = Some(n);
+                }
+            }
+        } else if let Some((start, end)) = split_citation_range(part) {
+            indices.extend(start..=end);
+        } else {
+            return None;
+        }
+    }
+    Some((indices, single))
+}
+
+pub(crate) fn extract_cited_indices(text: &str) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut prev_single: Option<(usize, usize)> = None;
+    let mut cursor = 0usize;
+    while let Some(rel_open) = text[cursor..].find('[') {
+        let open_idx = cursor + rel_open;
+        let after_open = open_idx + 1;
+        let Some(rel_close) = text[after_open..].find(']') else {
+            break;
+        };
+        let close_idx = after_open + rel_close;
+        let inner = &text[after_open..close_idx];
+        if inner.contains('[') || inner.contains('\n') {
+            cursor = after_open;
+            continue;
+        }
+        if let Some((nums, single_opt)) = parse_citation_bracket_inner(inner) {
+            out.extend(nums);
+            if let (Some((prev_end, prev_n)), Some(curr_n)) = (prev_single, single_opt)
+                && prev_n <= curr_n
+            {
+                let between = text[prev_end..open_idx].trim();
+                if matches!(between, "-" | "\u{2013}" | "\u{2014}") {
+                    out.extend(prev_n..=curr_n);
+                }
+            }
+            prev_single = single_opt.map(|n| (close_idx + 1, n));
+        }
+        cursor = close_idx + 1;
+    }
+    out
 }
 
 pub(crate) fn collect_symmetric_sources(
@@ -169,7 +238,7 @@ pub(crate) async fn run_blind_critique(
     let prompt = format!(
         "[Critique] {short_topic}\nTopic: {safe_topic}\nDraft Synthesis:\n{draft_ctx}\n\nRaw Numbered Source Excerpts:\n{sources_ctx}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues."
     );
-    match call_fast_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 450).await {
+    match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 700).await {
         Ok(raw) => parse_critique_response_with_draft(&raw, Some(synthesis_body)),
         Err(err) => CritiqueReport {
             passed: false,
@@ -217,7 +286,8 @@ pub(crate) async fn run_deep_symmetric_critique(
             "[Critique] {short_topic} (Chapter {}/{total_chaps}: {safe_title})\nTopic: {safe_topic}\nDraft Synthesis:\n{chap_draft_ctx}\n\nRaw Numbered Source Excerpts:\n{sources_ctx}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues.",
             idx + 1
         );
-        let rep = match call_fast_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 450).await {
+        let rep = match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 700).await
+        {
             Ok(raw) => parse_critique_response_with_draft(&raw, Some(&chap_draft)),
             Err(err) => CritiqueReport {
                 passed: false,
@@ -242,7 +312,7 @@ pub(crate) async fn run_deep_symmetric_critique(
         "[Critique] {short_topic} (Executive Summary)\nTopic: {safe_topic}\nDraft Synthesis:\n{exec_draft_ctx}\n\nSynthesized Chapters Context:\n{chapters_ctx}\n\nRaw Numbered Source Excerpts:\n{exec_sources_ctx}\n\nAudit ONLY the Executive Summary (including any parameters/benchmarks table) against the Synthesized Chapters Context and Raw Numbered Source Excerpts. Flag ONLY positive unsupported or contradicted claims or rescaled numbers—never penalize explicit caveats or retracted statements. Return JSON with AT MOST 5 concise distinct issues."
     );
     let summary_report =
-        match call_fast_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &exec_prompt, 450).await {
+        match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &exec_prompt, 700).await {
             Ok(raw) => parse_critique_response_with_draft(&raw, Some(exec_summary)),
             Err(err) => CritiqueReport {
                 passed: false,
@@ -259,27 +329,47 @@ pub(crate) async fn run_deep_symmetric_critique(
     }
 }
 
-fn combine_critique_reports(
+pub(crate) fn bundle_unclamped_defect_count(bundle: &DeepCritiqueBundle) -> usize {
+    let mut seen_norm: HashSet<String> = HashSet::new();
+    for rep in bundle
+        .chapter_reports
+        .iter()
+        .chain(std::iter::once(&bundle.summary_report))
+    {
+        for iss in &rep.issues {
+            if !is_non_defect_critique_line(iss) {
+                let norm = iss.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    seen_norm.insert(norm);
+                }
+            }
+        }
+    }
+    seen_norm.len().max(genuine_defect_count(&bundle.combined))
+}
+
+pub(crate) fn combine_critique_reports(
     chapter_reports: &[CritiqueReport],
     summary_report: &CritiqueReport,
 ) -> CritiqueReport {
     let mut seen_norm: HashSet<String> = HashSet::new();
     let mut issues: Vec<String> = Vec::new();
-    let mut first_error_summary: Option<String> = None;
+    let first_error_summary = chapter_reports
+        .iter()
+        .chain(std::iter::once(summary_report))
+        .find(|rep| is_critic_error_or_skip(rep))
+        .map(|rep| rep.summary.clone());
 
-    for rep in chapter_reports
+    'outer: for rep in chapter_reports
         .iter()
         .chain(std::iter::once(summary_report))
     {
-        if first_error_summary.is_none() && is_critic_error_or_skip(rep) {
-            first_error_summary = Some(rep.summary.clone());
-        }
         for iss in &rep.issues {
             let norm = iss.trim().to_ascii_lowercase();
             if !norm.is_empty() && seen_norm.insert(norm) {
                 issues.push(iss.clone());
                 if issues.len() >= 8 {
-                    break;
+                    break 'outer;
                 }
             }
         }

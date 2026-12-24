@@ -1,6 +1,6 @@
 use crate::critique::{
-    DeepCritiqueBundle, collect_symmetric_sources, format_symmetric_source_excerpts,
-    genuine_defect_count, is_critic_error_or_skip, run_deep_symmetric_critique,
+    DeepCritiqueBundle, bundle_unclamped_defect_count, collect_symmetric_sources,
+    format_symmetric_source_excerpts, is_critic_error_or_skip, run_deep_symmetric_critique,
 };
 use crate::{
     Config, CritiqueReport, MAX_REPAIR_CONCURRENCY, Source, call_primary_llm,
@@ -137,7 +137,7 @@ pub(crate) async fn run_bounded_repair_loop(
 ) -> (CritiqueReport, bool) {
     let short_topic = short_topic_label(topic);
     let mut ever_repaired = false;
-    let mut prev_defects = genuine_defect_count(&bundle.combined);
+    let mut prev_defects = bundle_unclamped_defect_count(&bundle);
 
     for _pass in 0..MAX_REPAIR_PASSES {
         if bundle.combined.passed || prev_defects == 0 || is_critic_error_or_skip(&bundle.combined)
@@ -326,7 +326,7 @@ pub(crate) async fn run_bounded_repair_loop(
             all_sources,
         )
         .await;
-        let new_defects = genuine_defect_count(&bundle.combined);
+        let new_defects = bundle_unclamped_defect_count(&bundle);
         if bundle.combined.passed || new_defects == 0 || new_defects >= prev_defects {
             break;
         }

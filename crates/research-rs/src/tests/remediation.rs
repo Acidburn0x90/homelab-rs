@@ -85,6 +85,7 @@ async fn test_run_brief_and_deep_domain_override_and_negated_caveat_no_demotion(
         primary_llm_url: format!("{base}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("research_rs_live.json"),
@@ -694,6 +695,7 @@ async fn test_empty_sources_skips_blind_llm_critique_fail_closed() {
         primary_llm_url: format!("http://{addr}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("live.json"),
@@ -983,6 +985,7 @@ async fn test_p0_1_chat_completion_retries_transient_503_and_deep_skips_critique
         primary_llm_url: format!("{base}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("live.json"),
@@ -1047,6 +1050,7 @@ async fn test_p1_1_blind_critic_err_fails_closed_and_gate_demotes_1_defect_and_s
         primary_llm_url: format!("http://{a1}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("live.json"),
@@ -1298,6 +1302,7 @@ async fn test_p0_2_symmetric_2800_char_critique_chapter_synced_summary_repair_an
         primary_llm_url: format!("{base}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("live.json"),
@@ -1763,6 +1768,7 @@ async fn test_p1_4_blind_critic_wraps_and_escapes_untrusted_draft_prompt_injecti
         primary_llm_url: format!("{base}/primary/v1/chat/completions"),
         primary_model: "mock-primary".into(),
         primary_llm_api_key: None,
+        critic_model: "mock-fast".into(),
         router_url: None,
         router_api_key: None,
         status_path: vault.join("status.json"),
@@ -1865,4 +1871,159 @@ fn test_select_search_engines_excludes_disabled_yahoo_across_all_domains() {
             );
         }
     }
+}
+
+#[test]
+fn test_h4_extract_cited_indices_grouped_and_range_citations() {
+    let draft = "Benchmarks span [6,7,8,9,10], [6-10], [8]–[10], [1, 3-5], and [12]—[14], while ignoring [0], [51], [1-2026], and [Ch 1/3].";
+    let cited = crate::critique::extract_cited_indices(draft);
+    for expected in [1usize, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14] {
+        assert!(
+            cited.contains(&expected),
+            "expected cited index {expected} in {cited:?}"
+        );
+    }
+    for excluded in [0usize, 2, 11, 15, 51, 2026] {
+        assert!(
+            !cited.contains(&excluded),
+            "unexpected index {excluded} in {cited:?}"
+        );
+    }
+}
+
+#[test]
+fn test_h4_combine_critique_reports_outer_cap_at_8() {
+    let chap1 = CritiqueReport {
+        passed: false,
+        issues: (1..=5).map(|i| format!("Chapter 1 defect {i}")).collect(),
+        summary: "5 issues".into(),
+    };
+    let chap2 = CritiqueReport {
+        passed: false,
+        issues: (6..=10).map(|i| format!("Chapter 2 defect {i}")).collect(),
+        summary: "5 issues".into(),
+    };
+    let summary_rep = CritiqueReport {
+        passed: false,
+        issues: vec![
+            "Exec summary defect 11".into(),
+            "Exec summary defect 12".into(),
+        ],
+        summary: "2 issues".into(),
+    };
+    let combined =
+        crate::critique::combine_critique_reports(&[chap1.clone(), chap2.clone()], &summary_rep);
+    assert!(!combined.passed);
+    assert_eq!(
+        combined.issues.len(),
+        8,
+        "combine_critique_reports must strictly cap total issues at 8 across all chapters + summary, got {}: {:?}",
+        combined.issues.len(),
+        combined.issues
+    );
+    let bundle = crate::critique::DeepCritiqueBundle {
+        chapter_reports: vec![chap1, chap2],
+        summary_report: summary_rep,
+        combined,
+    };
+    assert_eq!(
+        crate::critique::bundle_unclamped_defect_count(&bundle),
+        12,
+        "unclamped defect count must track all 12 distinct defects so repair pass-2 progress is not masked by the 8-item display cap"
+    );
+}
+
+#[test]
+fn test_h4_ai_and_ml_excludes_mdn_while_systems_keeps_mdn() {
+    let ai_engines = select_search_engines("UCRA uncertainty routing benchmark", "ai-and-ml");
+    assert_eq!(
+        ai_engines,
+        "openalex,arxiv,huggingface,hackernews,wikipedia"
+    );
+    assert!(!ai_engines.split(',').any(|e| e.trim() == "mdn"));
+
+    let sys_engines = select_search_engines("Linux WireGuard MTU tuning", "systems-and-hardware");
+    assert!(sys_engines.split(',').any(|e| e.trim() == "mdn"));
+}
+
+#[tokio::test]
+async fn test_h4_critic_model_defaults_to_primary_and_overrides_via_env() {
+    let home = PathBuf::from("/tmp/fake-home-h4-critic");
+    let empty_file = HashMap::new();
+
+    // 1. Default critic_model matches cfg.primary_model ("mistral-5-nano").
+    let cfg_def = Config::from_sources(&home, |_| None, &empty_file);
+    assert_eq!(cfg_def.primary_model, "mistral-5-nano");
+    assert_eq!(cfg_def.critic_model, "mistral-5-nano");
+
+    // 2. If RESEARCH_PRIMARY_MODEL is overridden and RESEARCH_CRITIC_MODEL is unset, critic_model follows primary_model.
+    let cfg_prim = Config::from_sources(
+        &home,
+        |k| (k == "RESEARCH_PRIMARY_MODEL").then(|| "custom-95b".to_string()),
+        &empty_file,
+    );
+    assert_eq!(cfg_prim.critic_model, "custom-95b");
+
+    // 3. Explicit RESEARCH_CRITIC_MODEL overrides primary_model.
+    let cfg_override = Config::from_sources(
+        &home,
+        |k| match k {
+            "RESEARCH_PRIMARY_MODEL" => Some("mistral-5-nano".to_string()),
+            "RESEARCH_CRITIC_MODEL" => Some("qwen3.5-4b-drafter".to_string()),
+            _ => None,
+        },
+        &empty_file,
+    );
+    assert_eq!(cfg_override.critic_model, "qwen3.5-4b-drafter");
+
+    // 4. Verify live blind critique call uses critic_model ("mistral-5-nano"), temperature 0.0, max_tokens 700, reasoning_budget_tokens 256.
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await
+            && let Some((_m, _t, body)) = read_http_request(&mut s).await
+        {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            cap_srv.lock().unwrap().push(req);
+            let ok_json = json!({
+                "passed": true,
+                "issues": [],
+                "summary": "No factual defects found."
+            })
+            .to_string();
+            let resp = json!({"choices": [{"message": {"content": ok_json}}]}).to_string();
+            write_http_response(&mut s, "application/json", &resp).await;
+        }
+    });
+
+    let mut cfg_live = cfg_def;
+    cfg_live.primary_llm_url = format!("http://{addr}/primary/v1/chat/completions");
+    cfg_live.fast_llm_url = "http://127.0.0.1:1/should-not-hit-fast".to_string();
+    let sources = vec![Source {
+        index: 1,
+        title: "WorkX".into(),
+        url: "https://arxiv.org/abs/2612.36899".into(),
+        snippet: "2.8x speedup.".into(),
+        excerpt: "WorkX achieves over 2.8x decoding speedup [1].".into(),
+    }];
+    let client = build_http_client();
+    let rep = run_blind_critique(
+        &client,
+        &cfg_live,
+        "WorkX Benchmark",
+        "WorkX achieves over 2.8x decoding speedup [1].",
+        &sources,
+    )
+    .await;
+    server.abort();
+    assert!(rep.passed && rep.issues.is_empty(), "got: {rep:?}");
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], "mistral-5-nano");
+    assert_eq!(reqs[0]["temperature"], 0.0);
+    assert_eq!(reqs[0]["max_tokens"], 700);
+    assert_eq!(reqs[0]["reasoning_budget_tokens"], 256);
+    assert_eq!(reqs[0]["messages"].as_array().unwrap().len(), 2);
 }

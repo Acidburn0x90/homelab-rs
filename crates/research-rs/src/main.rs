@@ -69,6 +69,7 @@ struct Config {
     primary_llm_url: String,
     primary_model: String,
     primary_llm_api_key: Option<String>,
+    critic_model: String,
     router_url: Option<String>,
     router_api_key: Option<String>,
     status_path: PathBuf,
@@ -172,19 +173,24 @@ impl Config {
                 "LOCAL_LLM_API_KEY_FILE",
             ],
         );
+        let fast_model = resolve_or("RESEARCH_FAST_MODEL", "qwen3.5-4b-drafter");
+        let primary_model = resolve_or("RESEARCH_PRIMARY_MODEL", "mistral-5-nano");
+        let critic_model =
+            resolve_opt("RESEARCH_CRITIC_MODEL").unwrap_or_else(|| primary_model.clone());
         Self {
             fast_llm_url: resolve_or(
                 "RESEARCH_FAST_LLM_URL",
                 "http://127.0.0.1:11437/v1/chat/completions",
             ),
-            fast_model: resolve_or("RESEARCH_FAST_MODEL", "qwen3.5-4b-drafter"),
+            fast_model,
             fast_llm_api_key,
             primary_llm_url: resolve_or(
                 "RESEARCH_PRIMARY_LLM_URL",
                 "http://127.0.0.1:11435/v1/chat/completions",
             ),
-            primary_model: resolve_or("RESEARCH_PRIMARY_MODEL", "mistral-5-nano"),
+            primary_model,
             primary_llm_api_key,
+            critic_model,
             router_url,
             router_api_key,
             status_path,
@@ -510,7 +516,7 @@ pub fn select_search_engines(topic: &str, domain: &str) -> &'static str {
         || domain == "math-and-theory"
         || AI_KEYWORDS.iter().any(|kw| tl.contains(kw))
     {
-        "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
+        "openalex,arxiv,huggingface,hackernews,wikipedia"
     } else if domain == "systems-and-hardware" || domain == "networking-and-protocols" {
         "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
     } else {
@@ -750,6 +756,52 @@ async fn call_fast_llm(
     call_chat_completion(client, url, bearer, &payload, FAST_LLM_TIMEOUT).await
 }
 
+pub(crate) async fn call_critic_llm(
+    client: &Client,
+    cfg: &Config,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let is_fast_critic = cfg.critic_model == cfg.fast_model;
+    let mut payload = json!({
+        "model": cfg.critic_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    });
+    if is_fast_critic {
+        payload["chat_template_kwargs"] = json!({"enable_thinking": false});
+    } else {
+        payload["reasoning_budget_tokens"] = json!(256);
+    }
+    let (url, bearer, timeout) = if let Some(router_url) = cfg.router_url.as_deref() {
+        payload["stream"] = json!(true);
+        let t = if is_fast_critic {
+            FAST_LLM_TIMEOUT
+        } else {
+            primary_llm_timeout()
+        };
+        (router_url, cfg.router_api_key.as_deref(), t)
+    } else if is_fast_critic {
+        (
+            cfg.fast_llm_url.as_str(),
+            cfg.fast_llm_api_key.as_deref(),
+            FAST_LLM_TIMEOUT,
+        )
+    } else {
+        (
+            cfg.primary_llm_url.as_str(),
+            cfg.primary_llm_api_key.as_deref(),
+            primary_llm_timeout(),
+        )
+    };
+    call_chat_completion(client, url, bearer, &payload, timeout).await
+}
+
 async fn call_primary_llm(
     client: &Client,
     cfg: &Config,
@@ -959,19 +1011,25 @@ async fn call_chat_completion_with_policy(
     Ok(strip_think_blocks(content).trim().to_string())
 }
 
-fn strip_think_blocks(s: &str) -> String {
+fn strip_delimited_tag(s: &str, open_tag: &str, close_tag: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(open) = rest.find("<think>") {
+    while let Some(open) = rest.find(open_tag) {
         out.push_str(&rest[..open]);
-        if let Some(close_rel) = rest[open + 7..].find("</think>") {
-            rest = &rest[open + 7 + close_rel + 8..];
+        let after_open = &rest[open + open_tag.len()..];
+        if let Some(close_rel) = after_open.find(close_tag) {
+            rest = &after_open[close_rel + close_tag.len()..];
         } else {
             return out;
         }
     }
     out.push_str(rest);
     out
+}
+
+fn strip_think_blocks(s: &str) -> String {
+    let s1 = strip_delimited_tag(s, "<think>", "</think>");
+    strip_delimited_tag(&s1, "[THINK]", "[/THINK]")
 }
 
 fn parse_string_list(raw: &str, max_items: usize) -> Vec<String> {
@@ -5734,6 +5792,7 @@ mod tests {
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: brief_dir.join("status.json"),
@@ -5887,6 +5946,7 @@ mod tests {
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: status_path.clone(),
@@ -6197,6 +6257,7 @@ mod tests {
             primary_llm_url: "http://127.0.0.1:1/unused".into(),
             primary_model: "mistral-5-nano".into(),
             primary_llm_api_key: None,
+            critic_model: "mistral-5-nano".into(),
             router_url: Some(router_url),
             router_api_key: Some("router-secret-123".into()),
             status_path: dir.join("status.json"),
@@ -6356,11 +6417,11 @@ mod tests {
         );
         assert_eq!(
             select_search_engines("FlashAttention quantization", "ai-and-ml"),
-            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
+            "openalex,arxiv,huggingface,hackernews,wikipedia"
         );
         assert_eq!(
             select_search_engines("Kernel benchmark paper survey", "systems-and-hardware"),
-            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
+            "openalex,arxiv,huggingface,hackernews,wikipedia"
         );
         assert_eq!(
             select_search_engines("Ghidra decompiler scripts", "security-and-re"),
@@ -7039,6 +7100,7 @@ mod tests {
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: vault.join("research_rs_live.json"),
@@ -7156,6 +7218,7 @@ mod tests {
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: vault.join("research_rs_live.json"),
@@ -7570,6 +7633,7 @@ mod tests {
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: brief_dir.join("status.json"),
@@ -8596,7 +8660,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         // Search engine selection includes openalex/arxiv/huggingface for agentic-engineering.
         assert_eq!(
             select_search_engines("Context engineering harness", "agentic-engineering"),
-            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
+            "openalex,arxiv,huggingface,hackernews,wikipedia"
         );
     }
 
@@ -8743,6 +8807,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),
@@ -8940,6 +9005,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),
@@ -9543,6 +9609,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             primary_llm_url: format!("{base}/primary/v1/chat/completions"),
             primary_model: "mock-primary".into(),
             primary_llm_api_key: None,
+            critic_model: "mock-fast".into(),
             router_url: None,
             router_api_key: None,
             status_path: vault.join("status.json"),

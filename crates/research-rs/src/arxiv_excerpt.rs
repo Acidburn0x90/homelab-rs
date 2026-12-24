@@ -16,6 +16,7 @@ const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(4);
 static PDF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn section_aware_arxiv_excerpt(clean_full: &str, max_chars: usize) -> String {
+    let clean_full = clean_full.trim();
     if clean_full.chars().count() <= max_chars {
         return clean_full.to_string();
     }
@@ -32,7 +33,7 @@ pub(crate) fn section_aware_arxiv_excerpt(clean_full: &str, max_chars: usize) ->
     }
     .trim();
 
-    let search_start = head_slice.len().min(clean_full.len());
+    let search_start = clean_full.ceil_char_boundary(head_slice.len().min(clean_full.len()));
     let tail_text = &clean_full[search_start..];
     let tail_lower = &lower[search_start..];
     const EMPIRICAL_HEADERS: &[&str] = &[
@@ -96,6 +97,14 @@ impl Drop for TempPdfGuard {
 }
 
 pub(crate) async fn extract_pdf_text_bounded(pdf_bytes: &[u8], max_chars: usize) -> Option<String> {
+    extract_pdf_text_with_program(pdf_bytes, max_chars, std::ffi::OsStr::new("pdftotext")).await
+}
+
+pub(crate) async fn extract_pdf_text_with_program(
+    pdf_bytes: &[u8],
+    max_chars: usize,
+    program: &std::ffi::OsStr,
+) -> Option<String> {
     if pdf_bytes.len() < 8
         || pdf_bytes.len() > MAX_PDF_FETCH_BYTES
         || !pdf_bytes.starts_with(b"%PDF-")
@@ -126,7 +135,7 @@ pub(crate) async fn extract_pdf_text_bounded(pdf_bytes: &[u8], max_chars: usize)
     }
     let _guard = TempPdfGuard(tmp_path.clone());
 
-    let mut child = Command::new("pdftotext")
+    let mut child = Command::new(program)
         .args(["-enc", "UTF-8", "-nopgbrk", "-q", "-l", "20"])
         .arg(&tmp_path)
         .arg("-")
@@ -137,11 +146,18 @@ pub(crate) async fn extract_pdf_text_bounded(pdf_bytes: &[u8], max_chars: usize)
         .spawn()
         .ok()?;
 
-    let mut stdout = child.stdout.take()?;
-    let read_fut = async {
+    let stdout = child.stdout.take()?;
+    let read_fut = async move {
         let mut buf = Vec::new();
-        let mut limited = (&mut stdout).take(MAX_PDFTOTEXT_STDOUT_BYTES);
-        limited.read_to_end(&mut buf).await.ok()?;
+        {
+            let mut limited = stdout.take(MAX_PDFTOTEXT_STDOUT_BYTES);
+            limited.read_to_end(&mut buf).await.ok()?;
+        }
+        if buf.len() == MAX_PDFTOTEXT_STDOUT_BYTES as usize {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Some(buf);
+        }
         let status = child.wait().await.ok()?;
         status.success().then_some(buf)
     };

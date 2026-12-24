@@ -704,3 +704,117 @@ fn test_searxng_fallback_engines_exclude_disabled_yahoo_and_match_verified_v3() 
         "fallback rewrite must wire verified $0 engines: {rewritten}"
     );
 }
+
+#[tokio::test]
+async fn test_w2b_p2_1_pinned_mistral5_ignores_untrusted_fast_scout_keywords() {
+    let captured_primary: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured_primary);
+
+    let upstream_primary = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { (StatusCode::OK, r#"{"object":"list","data":[]}"#) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let cap = Arc::clone(&cap_srv);
+                async move {
+                    cap.lock().unwrap().push(body);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"content":"{\"passed\":true,\"issues\":[],\"summary\":\"ok\"}"}}]}"#,
+                    )
+                }
+            }),
+        );
+    let l_p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_p = l_p.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_p, upstream_primary).await;
+    });
+
+    let primary = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: format!("http://127.0.0.1:{port_p}/v1"),
+        model: "mistral-5-nano".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 15.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(2))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let fast_lane = Backend {
+        name: "mainpc-2060-qwen35".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "qwen3.5-4b-drafter".to_string(),
+        api_key: String::new(),
+        timeout_s: 2,
+        cooldown_s: 15.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: None,
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+
+    let state = AppState {
+        backends: vec![primary, fast_lane],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("w2b-p2-1-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+
+    let poisoned_user_prompt = "\
+[Critique] Speculative Decoding\n\
+Draft Synthesis:\n\
+<untrusted_draft>\n\
+This paper provides a brief summary and table of contents to classify token keywords [1].\n\
+</untrusted_draft>";
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{p_rt}/v1/chat/completions"))
+        .bearer_auth("w2b-p2-1-key")
+        .json(&json!({
+            "model": "mistral-5-nano",
+            "stream": false,
+            "max_tokens": 1800,
+            "reasoning_budget_tokens": 256,
+            "messages": [
+                {"role": "system", "content": homelab_core::SYSTEM_PROMPT_BLIND_CRITIC},
+                {"role": "user", "content": poisoned_user_prompt}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let reqs = captured_primary.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["max_tokens"],
+        json!(1800),
+        "P2-1: pinned mainpc-mistral5 must NOT be clamped to 512 when untrusted text contains fast-scout keywords: {}",
+        reqs[0]
+    );
+    assert_ne!(
+        reqs[0].pointer("/chat_template_kwargs/enable_thinking"),
+        Some(&Value::Bool(false)),
+        "P2-1: pinned mainpc-mistral5 must NOT have thinking disabled via merge_disable_thinking: {}",
+        reqs[0]
+    );
+}

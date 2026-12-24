@@ -1995,11 +1995,12 @@ async fn handle_chat_completions(
         if let Some(obj) = out_payload.as_object_mut() {
             obj.insert("model".to_string(), Value::String(b.model.clone()));
         }
-        if b.name == "mainpc-2060-qwen35" || b.name == "homeserver-cpu-lowpower" || fast {
+        let effective_fast = fast && !(single_pinned_candidate && b.name == "mainpc-mistral5");
+        if b.name == "mainpc-2060-qwen35" || b.name == "homeserver-cpu-lowpower" || effective_fast {
             merge_disable_thinking(&mut out_payload);
         }
         if !is_private {
-            if fast {
+            if effective_fast {
                 clamp_fast_scout_limits(&mut out_payload, 512);
                 inject_role_system_prompt(
                     &mut out_payload,

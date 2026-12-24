@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout homelab-rs
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Lint workflows with pinned actionlint v1.7.12
         shell: bash
@@ -47,6 +49,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          expected_id="Acidburn0x90 <82596442+Acidburn0x90@users.noreply.github.com> | Acidburn0x90 <82596442+Acidburn0x90@users.noreply.github.com>"
+          commit_count="$(git rev-list --all --count)"
+          if [[ "$commit_count" -le 0 ]]; then
+            echo "::error::git rev-list --all returned zero commits" >&2
+            exit 1
+          fi
+          bad_ids="$(git log --all --format='%an <%ae> | %cn <%ce>' | grep -Fxv "$expected_id" || true)"
+          if [[ -n "$bad_ids" ]]; then
+            echo "::error::Commit history contains non-Acidburn0x90 author/committer identity:" >&2
+            echo "$bad_ids" >&2
+            exit 1
+          fi
+          echo "Full-history commit identity check clean across ${commit_count} commit(s)."
           python3 -B - <<'PY'
           import hashlib
           import pathlib
@@ -205,6 +220,8 @@ jobs:
     steps:
       - name: Checkout homelab-rs
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain (stable + rustfmt + clippy)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1

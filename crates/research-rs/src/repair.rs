@@ -1,22 +1,154 @@
 use crate::critique::{
     DeepCritiqueBundle, bundle_unclamped_defect_count, collect_symmetric_sources,
+    combine_critique_reports, critique_exec_summary, critique_single_chapter,
     format_symmetric_source_excerpts, is_critic_error_or_skip, run_deep_symmetric_critique,
 };
 use crate::{
     Config, CritiqueReport, MAX_REPAIR_CONCURRENCY, Source, call_primary_llm,
-    extract_bracket_citations, short_topic_label, strip_leading_duplicate_heading,
+    escape_untrusted_source_tags, extract_bracket_citations, short_topic_label,
+    strip_leading_duplicate_heading, truncate_chars,
 };
 use homelab_core::SYSTEM_PROMPT_CRITIC_REPAIR;
 use reqwest::Client;
 use tokio::task::JoinSet;
 
-pub(crate) const EXEC_SUMMARY_MAX_TOKENS_REASONING: u32 = 1500;
-pub(crate) const EXEC_SUMMARY_MAX_TOKENS_DIRECT: u32 = 1100;
+pub(crate) const EXEC_SUMMARY_MAX_TOKENS_REASONING: u32 = 2000;
+pub(crate) const EXEC_SUMMARY_MAX_TOKENS_DIRECT: u32 = 1500;
 const MAX_REPAIR_PASSES: usize = 2;
+
+pub(crate) fn truncate_summary_boundary_safe(s: &str, max_chars: usize) -> String {
+    let norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut cut = if norm.chars().count() <= max_chars {
+        norm.as_str()
+    } else {
+        let slice = truncate_chars(&norm, max_chars);
+        match slice.rfind(char::is_whitespace) {
+            Some(idx) if idx > 0 => &slice[..idx],
+            _ => slice,
+        }
+    };
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    for (idx, ch) in cut.char_indices() {
+        match ch {
+            '(' => stack.push((')', idx)),
+            '[' => stack.push((']', idx)),
+            '{' => stack.push(('}', idx)),
+            ')' | ']' | '}' if stack.last().is_some_and(|(exp, _)| *exp == ch) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if let Some(&(_, open_idx)) = stack.first()
+        && open_idx > 0
+    {
+        cut = &cut[..open_idx];
+    }
+    cut.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—' | '–' | '/' | '(' | '[' | '{')
+    })
+    .to_string()
+}
+
+pub(crate) fn extract_first_sentence_boundary_safe(cleaned: &str) -> &str {
+    let bytes = cleaned.as_bytes();
+    let mut bracket_depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => bracket_depth += 1,
+            b')' | b']' | b'}' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'.' | b'!' | b'?'
+                if bracket_depth == 0
+                    && idx + 1 < bytes.len()
+                    && bytes[idx + 1].is_ascii_whitespace() =>
+            {
+                let prev_tok = cleaned[..idx]
+                    .rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | '['))
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(
+                    prev_tok.as_str(),
+                    "vs" | "cf"
+                        | "al"
+                        | "fig"
+                        | "sec"
+                        | "eq"
+                        | "no"
+                        | "vol"
+                        | "approx"
+                        | "ca"
+                        | "e.g"
+                        | "i.e"
+                ) {
+                    return &cleaned[..=idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    cleaned
+}
+
+pub(crate) fn format_primary_paper_anchor(s1: &Source) -> String {
+    let title = escape_untrusted_source_tags(&s1.title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let url = escape_untrusted_source_tags(&s1.url)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("");
+    format!("Primary paper [1]: {title} ({url})")
+}
+
+fn scrub_repaired_chapters_leak(s: &str) -> String {
+    const NEEDLE: &[u8] = b"repaired chapters";
+    let mut cleaned_lines = Vec::new();
+    for line in s.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#')
+            && trimmed
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case("repaired chapters")
+        {
+            continue;
+        }
+        cleaned_lines.push(line);
+    }
+    let joined = cleaned_lines.join("\n");
+    let bytes = joined.as_bytes();
+    let mut out = String::with_capacity(joined.len());
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            out.push_str(&joined[seg_start..i]);
+            if bytes[i].is_ascii_uppercase() && bytes[i + 9].is_ascii_uppercase() {
+                out.push_str("chapters");
+            } else if bytes[i].is_ascii_uppercase() {
+                out.push_str("Chapters");
+            } else {
+                out.push_str("chapters");
+            }
+            i += NEEDLE.len();
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&joined[seg_start..]);
+    out.trim().to_string()
+}
 
 pub(crate) fn clean_exec_summary_output(raw: &str, topic: &str) -> String {
     let no_topic = strip_leading_duplicate_heading(raw.trim(), topic);
-    strip_leading_duplicate_heading(no_topic.trim(), "Executive Summary")
+    let no_exec = strip_leading_duplicate_heading(no_topic.trim(), "Executive Summary");
+    scrub_repaired_chapters_leak(&no_exec)
 }
 
 pub(crate) fn select_chapters_for_repair(
@@ -153,12 +285,12 @@ pub(crate) async fn run_bounded_repair_loop(
             .take(cfg.max_repair_chapters)
             .collect();
         if target_chapters.len() < cfg.max_repair_chapters {
-            for idx in select_chapters_for_repair(
-                chapters_md,
-                &bundle.combined.issues,
-                cfg.max_repair_chapters,
-            ) {
-                if !target_chapters.contains(&idx) {
+            for idx in
+                select_chapters_for_repair(chapters_md, &bundle.combined.issues, chapters_md.len())
+            {
+                if !target_chapters.contains(&idx)
+                    && bundle.chapter_reports.get(idx).is_none_or(|r| !r.passed)
+                {
                     target_chapters.push(idx);
                     if target_chapters.len() >= cfg.max_repair_chapters {
                         break;
@@ -245,13 +377,14 @@ pub(crate) async fn run_bounded_repair_loop(
             }
         }
         repaired_results.sort_by_key(|(idx, _)| *idx);
-        let mut chapters_repaired_this_pass = false;
+        let mut modified_chapters: Vec<usize> = Vec::new();
         for (idx, cleaned) in repaired_results {
             if let Some(slot) = chapters_md.get_mut(idx) {
                 slot.1 = cleaned;
-                chapters_repaired_this_pass = true;
+                modified_chapters.push(idx);
             }
         }
+        let chapters_repaired_this_pass = !modified_chapters.is_empty();
 
         let mut pass_repaired = chapters_repaired_this_pass;
         if chapters_repaired_this_pass || !bundle.summary_report.passed {
@@ -275,7 +408,7 @@ pub(crate) async fn run_bounded_repair_loop(
             let exec_sources = collect_symmetric_sources(exec_summary, &[], all_sources);
             let excerpts = format_symmetric_source_excerpts(&exec_sources);
             let repair_prompt = format!(
-                "[Repair Summary] {short_topic}\nTopic: {topic}\n\nCurrent Executive Summary:\n{exec_summary}\n\nRepaired Chapters:\n{valid_repaired_chapters}\n\nFlagged Critique Issues:\n{issues_md}\n\nRaw Numbered Source Excerpts:\n{excerpts}\n\nSynchronize and revise the Executive Summary (including any `### Actionable Parameters & Benchmarks` Markdown table, ensuring complete rows without truncation) strictly against the Repaired Chapters and Raw Numbered Source Excerpts. Preserve valid inline [n] citations and do NOT repeat the `## Executive Summary` heading."
+                "[Repair Summary] {short_topic}\nTopic: {topic}\n\nCurrent Executive Summary:\n{exec_summary}\n\nChapters:\n{valid_repaired_chapters}\n\nFlagged Critique Issues:\n{issues_md}\n\nRaw Numbered Source Excerpts:\n{excerpts}\n\nSynchronize and revise the Executive Summary (including any concise `### Actionable Parameters & Benchmarks` Markdown table of <= 8 complete, untruncated rows focused strictly on the primary target system and direct baselines) strictly against the Chapters and Raw Numbered Source Excerpts. Never leak internal repair labels (such as \"Repaired Chapters\" or \"Flagged Critique Issues\") into user-facing text, preserve valid inline [n] citations, and do NOT repeat the `## Executive Summary` heading."
             );
             let exec_repaired_raw = match call_primary_llm(
                 client,
@@ -316,16 +449,41 @@ pub(crate) async fn run_bounded_repair_loop(
             break;
         }
         ever_repaired = true;
-        bundle = run_deep_symmetric_critique(
-            client,
-            cfg,
-            topic,
-            exec_summary,
-            chapters_md,
-            chapter_sources,
-            all_sources,
-        )
-        .await;
+        if bundle.chapter_reports.len() == chapters_md.len() && !all_sources.is_empty() {
+            for &idx in &modified_chapters {
+                if let Some((section_title, chapter_body)) = chapters_md.get(idx) {
+                    let own = chapter_sources.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+                    bundle.chapter_reports[idx] = critique_single_chapter(
+                        client,
+                        cfg,
+                        topic,
+                        idx,
+                        total_chaps,
+                        section_title,
+                        chapter_body,
+                        own,
+                        all_sources,
+                    )
+                    .await;
+                }
+            }
+            bundle.summary_report =
+                critique_exec_summary(client, cfg, topic, exec_summary, chapters_md, all_sources)
+                    .await;
+            bundle.combined =
+                combine_critique_reports(&bundle.chapter_reports, &bundle.summary_report);
+        } else {
+            bundle = run_deep_symmetric_critique(
+                client,
+                cfg,
+                topic,
+                exec_summary,
+                chapters_md,
+                chapter_sources,
+                all_sources,
+            )
+            .await;
+        }
         let new_defects = bundle_unclamped_defect_count(&bundle);
         if bundle.combined.passed || new_defects == 0 || new_defects >= prev_defects {
             break;

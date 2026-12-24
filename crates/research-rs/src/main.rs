@@ -12,7 +12,8 @@ use federated::{
 };
 use repair::{
     EXEC_SUMMARY_MAX_TOKENS_DIRECT, EXEC_SUMMARY_MAX_TOKENS_REASONING, clean_exec_summary_output,
-    run_bounded_repair_loop,
+    extract_first_sentence_boundary_safe, format_primary_paper_anchor, run_bounded_repair_loop,
+    truncate_summary_boundary_safe,
 };
 
 use homelab_core::{
@@ -2246,29 +2247,7 @@ async fn fetch_sources(
 }
 
 fn escape_untrusted_source_tags(s: &str) -> String {
-    const OPEN: &[u8] = b"<untrusted_sources";
-    const CLOSE: &[u8] = b"</untrusted_sources";
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut seg_start = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && ((i + OPEN.len() <= bytes.len()
-                && bytes[i..i + OPEN.len()].eq_ignore_ascii_case(OPEN))
-                || (i + CLOSE.len() <= bytes.len()
-                    && bytes[i..i + CLOSE.len()].eq_ignore_ascii_case(CLOSE)))
-        {
-            out.push_str(&s[seg_start..i]);
-            out.push_str("&lt;");
-            i += 1;
-            seg_start = i;
-            continue;
-        }
-        i += 1;
-    }
-    out.push_str(&s[seg_start..]);
-    out
+    critique::escape_untrusted_draft_tags(s)
 }
 
 fn wrap_untrusted_sources(inner: &str) -> String {
@@ -3047,21 +3026,13 @@ const CRITIC_FAIL_CLOSED_MARKER: &str =
     "Critic returned passed: false (defect details filtered or omitted)";
 
 fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<CritiqueReport> {
-    if !cleaned.contains("\"passed\"") {
+    if !cleaned.starts_with('{')
+        || (!cleaned.contains("\"passed\"") && !cleaned.contains("\"issues\""))
+    {
         return None;
     }
-    let raw_passed =
-        if cleaned.contains("\"passed\": false") || cleaned.contains("\"passed\":false") {
-            false
-        } else if cleaned.contains("\"passed\": true") || cleaned.contains("\"passed\":true") {
-            true
-        } else {
-            return None;
-        };
 
     let mut extracted = Vec::new();
-    let mut saw_closing_bracket = false;
-    let mut saw_unclosed_item = false;
     if let Some(issues_pos) = cleaned.find("\"issues\"")
         && let Some(bracket_rel) = cleaned[issues_pos..].find('[')
     {
@@ -3069,7 +3040,6 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
         let mut chars = arr_body.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == ']' {
-                saw_closing_bracket = true;
                 break;
             }
             if ch == '"' {
@@ -3098,7 +3068,6 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
                 if closed {
                     extracted.push(item);
                 } else {
-                    saw_unclosed_item = true;
                     break;
                 }
             }
@@ -3106,16 +3075,12 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
     }
 
     let mut issues = dedup_issues(extracted, draft);
-    let effective_passed =
-        raw_passed && saw_closing_bracket && !saw_unclosed_item && issues.is_empty();
-    if !raw_passed && issues.is_empty() {
+    let effective_passed = false;
+    if issues.is_empty() {
         issues.push(CRITIC_FAIL_CLOSED_MARKER.to_string());
     }
-    let summary = if effective_passed {
-        "Audit passed (response truncated before summary).".to_string()
-    } else {
-        "Critique output truncated; showing up to 5 distinct recovered issues.".to_string()
-    };
+    let summary =
+        "Critique output truncated; showing up to 5 distinct recovered issues.".to_string();
     Some(CritiqueReport {
         passed: effective_passed,
         issues,
@@ -3132,16 +3097,6 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
     let no_think = strip_think_blocks(raw);
     let cleaned = strip_code_fence(no_think.trim()).trim();
 
-    let parsed: Option<Value> = serde_json::from_str::<Value>(cleaned).ok().or_else(|| {
-        let start = cleaned.find('{')?;
-        let end = cleaned.rfind('}')?;
-        if end > start {
-            serde_json::from_str::<Value>(&cleaned[start..=end]).ok()
-        } else {
-            None
-        }
-    });
-
     let unparseable = || CritiqueReport {
         passed: false,
         issues: Vec::new(),
@@ -3152,8 +3107,21 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         },
     };
 
+    if !cleaned.starts_with('{') {
+        return unparseable();
+    }
+
+    let parsed: Option<Value> = serde_json::from_str::<Value>(cleaned).ok();
     let Some(val) = parsed else {
-        if let Some(recovered) = recover_truncated_critique(cleaned, draft) {
+        let is_truncated_single_obj = matches!(
+            serde_json::Deserializer::from_str(cleaned)
+                .into_iter::<Value>()
+                .next(),
+            Some(Err(ref e)) if e.is_eof()
+        );
+        if is_truncated_single_obj
+            && let Some(recovered) = recover_truncated_critique(cleaned, draft)
+        {
             return recovered;
         }
         return unparseable();
@@ -3162,9 +3130,6 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         && (val.get("passed").and_then(Value::as_bool).is_some()
             || val.get("issues").and_then(Value::as_array).is_some());
     if !has_schema {
-        if let Some(recovered) = recover_truncated_critique(cleaned, draft) {
-            return recovered;
-        }
         return unparseable();
     }
 
@@ -3684,13 +3649,17 @@ async fn run_brief(
     let sources_md = format_sources_markdown(&sources);
     let core_body = format!("{core_sections}\n\n{sources_md}");
     // Evaluate core quality strictly BEFORE appending audit/novelty sections.
-    let quality = evaluate_report_quality(&core_body, sources.len());
+    let mut quality = evaluate_report_quality(&core_body, sources.len());
 
-    let critique = if enable_critique {
+    let has_failed_synthesis = core_sections
+        .trim_start()
+        .starts_with("Final synthesis failed:");
+    let critique = if enable_critique && !has_failed_synthesis {
         Some(run_blind_critique(client, cfg, question, &core_sections, &sources).await)
     } else {
         None
     };
+    apply_critique_gate(&mut quality, critique.as_ref());
     let novelty = if enable_novelty {
         run_novelty_diff(client, cfg, question, &core_sections, None).await
     } else {
@@ -4159,8 +4128,7 @@ fn build_l3_note(
     edges: &GraphEdges,
     body: &str,
 ) -> String {
-    let one_line_sum = summary.replace('\n', " ").trim().to_string();
-    let short_sum: String = one_line_sum.chars().take(180).collect();
+    let short_sum = truncate_summary_boundary_safe(summary, 180);
     format!(
         "---\n\
 id: \"{}\"\n\
@@ -4289,28 +4257,12 @@ fn extract_tldr_summary(exec_summary: &str, topic: &str, unique_urls: usize) -> 
         return fallback;
     }
 
-    let mut first_sentence = cleaned.as_str();
-    let bytes = cleaned.as_bytes();
-    for (idx, b) in bytes.iter().enumerate() {
-        if matches!(*b, b'.' | b'!' | b'?')
-            && idx + 1 < bytes.len()
-            && bytes[idx + 1].is_ascii_whitespace()
-        {
-            first_sentence = &cleaned[..=idx];
-            break;
-        }
-    }
-
-    if first_sentence.chars().count() <= 180 {
-        first_sentence.to_string()
+    let first_sentence = extract_first_sentence_boundary_safe(&cleaned);
+    let safe = truncate_summary_boundary_safe(first_sentence, 180);
+    if safe.is_empty() {
+        truncate_summary_boundary_safe(&fallback, 180)
     } else {
-        let slice = truncate_chars(first_sentence, 180);
-        let cut = match slice.rfind(char::is_whitespace) {
-            Some(idx) if idx > 0 => &slice[..idx],
-            _ => slice,
-        };
-        cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
-            .to_string()
+        safe
     }
 }
 
@@ -4512,6 +4464,7 @@ async fn run_deep(
         let mut global_seen: HashSet<String> = HashSet::new();
         let mut global_host_counts: HashMap<String, usize> = HashMap::new();
         let mut next_idx: usize = 1;
+        let mut primary_anchor: Option<String> = None;
 
         for (sec_i, section_title) in p_sections.into_iter().enumerate() {
             let sec_num = sec_i + 1;
@@ -4565,13 +4518,27 @@ async fn run_deep(
             .await;
             let sec_sources = fetch_sources(&p_client, candidates, next_idx).await;
             next_idx += sec_sources.len();
+            let owns_primary = sec_sources.iter().any(|s| s.index == 1);
+            if primary_anchor.is_none()
+                && let Some(s1) = sec_sources.iter().find(|s| s.index == 1)
+            {
+                primary_anchor = Some(format_primary_paper_anchor(s1));
+            }
+            let anchor_prefix = if sec_i > 0 && !owns_primary {
+                primary_anchor
+                    .as_deref()
+                    .map(|a| format!("{a}\n"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
 
             let evidence = if sec_sources.is_empty() {
                 "No new unique sources found for this chapter.".to_string()
             } else {
                 let ctx = format_sources_context(&sec_sources);
                 let comp_prompt = format!(
-                    "[Extract {sec_num}/{total_sections}] {section_title}\nTopic: {p_topic}\nChapter: {section_title}\n\nSources:\n{ctx}\nExtract crisp factual bullet points with quantitative details and preserve exact inline [n] citations matching the source numbers above."
+                    "[Extract {sec_num}/{total_sections}] {section_title}\nTopic: {p_topic}\n{anchor_prefix}Chapter: {section_title}\n\nSources:\n{ctx}\nExtract crisp factual bullet points with quantitative details and preserve exact inline [n] citations matching the source numbers above."
                 );
                 call_fast_llm(
                     &p_client,
@@ -4623,8 +4590,17 @@ async fn run_deep(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let primary_header = if sec_i > 0 && !sec_sources.iter().any(|s| s.index == 1) {
+            all_sources
+                .iter()
+                .find(|s| s.index == 1)
+                .map(|s1| format!("{}\n", format_primary_paper_anchor(s1)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let chap_prompt = format!(
-            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact bracketed numbers above. Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]; keep external literature findings cleanly separated from local-stack application."
+            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n{primary_header}\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact Available citations above ({valid_ids}). When Primary paper [1] is listed above, treat it as the dossier's anchor identity (never deny [1] exists or conflate adjacent papers with [1]). Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]; keep external literature findings cleanly separated from local-stack application."
         );
         let first_try = call_primary_llm(
             client,
@@ -4704,7 +4680,7 @@ async fn run_deep(
 
     let short_topic = short_topic_label(topic);
     let exec_prompt = format!(
-        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n] without repeating the `## Executive Summary` heading. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms), and never attach external [n] citations to local prompt identifiers (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally in source [n]. Follow the prose summary with a complete, untruncated `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
+        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n] without repeating the `## Executive Summary` heading. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms), and never attach external [n] citations to local prompt identifiers (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally in source [n]. Follow the prose summary with a concise, complete, untruncated `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`, at most 8 rows focused strictly on the primary target system and direct baselines) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
     );
     let exec_first = call_primary_llm(
         client,
@@ -6025,7 +6001,7 @@ mod tests {
         );
         assert_eq!(
             p_reqs[3].get("max_tokens").and_then(Value::as_u64),
-            Some(1500)
+            Some(2000)
         );
         assert_eq!(
             p_reqs[3]
@@ -7659,13 +7635,15 @@ mod tests {
         .await;
         server.abort();
 
-        // Core quality must remain unaffected by the critique text containing "Final synthesis failed".
-        assert!(
-            out.quality.passed,
-            "quality distorted by critique: {:?}",
+        // Core section failure scan must remain unaffected by critique text containing "Final synthesis failed",
+        // while apply_critique_gate demotes a flagged critique from verified -> needs_review.
+        assert_eq!(
+            out.quality.failed_sections, 0,
+            "core failed_sections distorted by critique appendix: {:?}",
             out.quality
         );
-        assert_eq!(out.quality.status, "verified");
+        assert!(!out.quality.passed);
+        assert_eq!(out.quality.status, "needs_review");
         assert!(out.critique.is_some());
         let critique = out.critique.unwrap();
         assert!(!critique.passed);
@@ -8867,8 +8845,8 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         let c_calls = critic_prompts.lock().unwrap();
         assert_eq!(
             c_calls.len(),
-            6,
-            "expected initial per-chapter+summary critique (3) + post-repair re-critique (3)"
+            5,
+            "expected initial per-chapter+summary critique (3) + incremental post-repair re-critique of modified chapter + summary (2)"
         );
         assert!(c_calls[..3].iter().any(|p| p.contains("999 ms")));
         assert!(

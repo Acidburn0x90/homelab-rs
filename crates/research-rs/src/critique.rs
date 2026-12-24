@@ -248,6 +248,72 @@ pub(crate) async fn run_blind_critique(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn critique_single_chapter(
+    client: &Client,
+    cfg: &Config,
+    topic: &str,
+    idx: usize,
+    total_chaps: usize,
+    section_title: &str,
+    chapter_body: &str,
+    own_sources: &[Source],
+    all_sources: &[Source],
+) -> CritiqueReport {
+    let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
+    let safe_topic = escape_untrusted_draft_tags(topic);
+    let sym_sources = collect_symmetric_sources(chapter_body, own_sources, all_sources);
+    let sources_ctx = format_symmetric_source_excerpts(&sym_sources);
+    let safe_title = escape_untrusted_draft_tags(section_title);
+    let chap_draft = format!("## {section_title}\n\n{chapter_body}");
+    let chap_draft_ctx = wrap_untrusted_draft(&chap_draft);
+    let prompt = format!(
+        "[Critique] {short_topic} (Chapter {}/{total_chaps}: {safe_title})\nTopic: {safe_topic}\nDraft Synthesis:\n{chap_draft_ctx}\n\nRaw Numbered Source Excerpts:\n{sources_ctx}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues.",
+        idx + 1
+    );
+    match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 700).await {
+        Ok(raw) => parse_critique_response_with_draft(&raw, Some(&chap_draft)),
+        Err(err) => CritiqueReport {
+            passed: false,
+            issues: Vec::new(),
+            summary: format!("Critique failed: {err}"),
+        },
+    }
+}
+
+pub(crate) async fn critique_exec_summary(
+    client: &Client,
+    cfg: &Config,
+    topic: &str,
+    exec_summary: &str,
+    chapters_md: &[(String, String)],
+    all_sources: &[Source],
+) -> CritiqueReport {
+    let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
+    let safe_topic = escape_untrusted_draft_tags(topic);
+    let joined_chapters = chapters_md
+        .iter()
+        .map(|(t, b)| format!("## {t}\n\n{b}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let chapters_ctx = wrap_untrusted_draft(truncate_chars(&joined_chapters, 8500));
+    let exec_sources = collect_symmetric_sources(exec_summary, &[], all_sources);
+    let exec_sources_ctx = format_symmetric_source_excerpts(&exec_sources);
+    let exec_draft = format!("## Executive Summary\n\n{exec_summary}");
+    let exec_draft_ctx = wrap_untrusted_draft(&exec_draft);
+    let exec_prompt = format!(
+        "[Critique] {short_topic} (Executive Summary)\nTopic: {safe_topic}\nDraft Synthesis:\n{exec_draft_ctx}\n\nSynthesized Chapters Context:\n{chapters_ctx}\n\nRaw Numbered Source Excerpts:\n{exec_sources_ctx}\n\nAudit ONLY the Executive Summary (including any parameters/benchmarks table) against the Synthesized Chapters Context and Raw Numbered Source Excerpts. Flag ONLY positive unsupported or contradicted claims or rescaled numbers—never penalize explicit caveats or retracted statements. Return JSON with AT MOST 5 concise distinct issues."
+    );
+    match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &exec_prompt, 700).await {
+        Ok(raw) => parse_critique_response_with_draft(&raw, Some(exec_summary)),
+        Err(err) => CritiqueReport {
+            passed: false,
+            issues: Vec::new(),
+            summary: format!("Critique failed: {err}"),
+        },
+    }
+}
+
 pub(crate) async fn run_deep_symmetric_critique(
     client: &Client,
     cfg: &Config,
@@ -270,56 +336,28 @@ pub(crate) async fn run_deep_symmetric_critique(
         };
     }
 
-    let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
-    let safe_topic = escape_untrusted_draft_tags(topic);
     let total_chaps = chapters_md.len();
     let mut chapter_reports = Vec::with_capacity(total_chaps);
-
     for (idx, (section_title, chapter_body)) in chapters_md.iter().enumerate() {
         let own = chapter_sources.get(idx).map(Vec::as_slice).unwrap_or(&[]);
-        let sym_sources = collect_symmetric_sources(chapter_body, own, all_sources);
-        let sources_ctx = format_symmetric_source_excerpts(&sym_sources);
-        let safe_title = escape_untrusted_draft_tags(section_title);
-        let chap_draft = format!("## {section_title}\n\n{chapter_body}");
-        let chap_draft_ctx = wrap_untrusted_draft(&chap_draft);
-        let prompt = format!(
-            "[Critique] {short_topic} (Chapter {}/{total_chaps}: {safe_title})\nTopic: {safe_topic}\nDraft Synthesis:\n{chap_draft_ctx}\n\nRaw Numbered Source Excerpts:\n{sources_ctx}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues.",
-            idx + 1
+        chapter_reports.push(
+            critique_single_chapter(
+                client,
+                cfg,
+                topic,
+                idx,
+                total_chaps,
+                section_title,
+                chapter_body,
+                own,
+                all_sources,
+            )
+            .await,
         );
-        let rep = match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 700).await
-        {
-            Ok(raw) => parse_critique_response_with_draft(&raw, Some(&chap_draft)),
-            Err(err) => CritiqueReport {
-                passed: false,
-                issues: Vec::new(),
-                summary: format!("Critique failed: {err}"),
-            },
-        };
-        chapter_reports.push(rep);
     }
 
-    let joined_chapters = chapters_md
-        .iter()
-        .map(|(t, b)| format!("## {t}\n\n{b}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let chapters_ctx = wrap_untrusted_draft(truncate_chars(&joined_chapters, 8500));
-    let exec_sources = collect_symmetric_sources(exec_summary, &[], all_sources);
-    let exec_sources_ctx = format_symmetric_source_excerpts(&exec_sources);
-    let exec_draft = format!("## Executive Summary\n\n{exec_summary}");
-    let exec_draft_ctx = wrap_untrusted_draft(&exec_draft);
-    let exec_prompt = format!(
-        "[Critique] {short_topic} (Executive Summary)\nTopic: {safe_topic}\nDraft Synthesis:\n{exec_draft_ctx}\n\nSynthesized Chapters Context:\n{chapters_ctx}\n\nRaw Numbered Source Excerpts:\n{exec_sources_ctx}\n\nAudit ONLY the Executive Summary (including any parameters/benchmarks table) against the Synthesized Chapters Context and Raw Numbered Source Excerpts. Flag ONLY positive unsupported or contradicted claims or rescaled numbers—never penalize explicit caveats or retracted statements. Return JSON with AT MOST 5 concise distinct issues."
-    );
     let summary_report =
-        match call_critic_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &exec_prompt, 700).await {
-            Ok(raw) => parse_critique_response_with_draft(&raw, Some(exec_summary)),
-            Err(err) => CritiqueReport {
-                passed: false,
-                issues: Vec::new(),
-                summary: format!("Critique failed: {err}"),
-            },
-        };
+        critique_exec_summary(client, cfg, topic, exec_summary, chapters_md, all_sources).await;
 
     let combined = combine_critique_reports(&chapter_reports, &summary_report);
     DeepCritiqueBundle {

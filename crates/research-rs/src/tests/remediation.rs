@@ -1838,3 +1838,31 @@ async fn test_p1_4_blind_critic_wraps_and_escapes_untrusted_draft_prompt_injecti
         );
     }
 }
+
+#[test]
+fn test_select_search_engines_excludes_disabled_yahoo_across_all_domains() {
+    let cases = [
+        ("FlashAttention v3 kernel", "ai-and-ml"),
+        ("Agentic memory router", "agentic-engineering"),
+        ("Markov chain Monte Carlo", "math-and-simulations"),
+        ("Category theory proofs", "math-and-theory"),
+        ("NVMe APST power state latency", "systems-and-hardware"),
+        (
+            "Tailscale WireGuard MSS clamping",
+            "networking-and-protocols",
+        ),
+        ("Ghidra decompiler binary triage", "security-and-re"),
+        ("General topic overview", "general"),
+        ("", ""),
+    ];
+    for (topic, domain) in cases {
+        let engines = select_search_engines(topic, domain);
+        assert!(!engines.is_empty());
+        for forbidden in ["yahoo", "google", "bing", "duckduckgo", "brave"] {
+            assert!(
+                !engines.split(',').any(|e| e.trim() == forbidden),
+                "select_search_engines({topic:?}, {domain:?}) = {engines:?} must exclude '{forbidden}'"
+            );
+        }
+    }
+}

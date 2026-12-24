@@ -37,7 +37,8 @@ mod backend;
 use backend::{Backend, BackendHealth, SINGLE_PINNED_PROBE_MAX_COOLDOWN_S};
 
 const DEFAULT_SEARXNG_CATEGORIES: &str = "general,it";
-const SEARXNG_FALLBACK_ENGINES: &str = "yahoo,wikipedia,hackernews,arch linux wiki,arxiv";
+const SEARXNG_FALLBACK_ENGINES: &str =
+    "openalex,hackernews,mdn,stackoverflow,wikipedia,arxiv,arch linux wiki";
 const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
 const MAX_LLM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;

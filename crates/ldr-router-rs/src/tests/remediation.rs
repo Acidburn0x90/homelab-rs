@@ -676,3 +676,31 @@ async fn test_p0_1_single_pinned_backend_probe_failure_caps_cooldown_at_15s() {
         "single pinned backend probe failures must cap cooldown <= 15s (not spiral to 600s), got {rem}s: {snap}"
     );
 }
+
+#[test]
+fn test_searxng_fallback_engines_exclude_disabled_yahoo_and_match_verified_v3() {
+    assert_eq!(
+        SEARXNG_FALLBACK_ENGINES,
+        "openalex,hackernews,mdn,stackoverflow,wikipedia,arxiv,arch linux wiki"
+    );
+    for disabled in ["yahoo", "google", "bing", "duckduckgo", "brave"] {
+        assert!(
+            !SEARXNG_FALLBACK_ENGINES
+                .split(',')
+                .any(|e| e.trim() == disabled),
+            "SEARXNG_FALLBACK_ENGINES must not include disabled/CAPTCHA engine '{disabled}'"
+        );
+    }
+    let rewritten = with_fallback_engines(
+        "/search?q=speculative+decoding&engines=yahoo&format=json",
+        SEARXNG_FALLBACK_ENGINES,
+    );
+    assert!(
+        !rewritten.contains("yahoo"),
+        "fallback rewrite must strip broken yahoo engine: {rewritten}"
+    );
+    assert!(
+        rewritten.contains("openalex"),
+        "fallback rewrite must wire verified $0 engines: {rewritten}"
+    );
+}

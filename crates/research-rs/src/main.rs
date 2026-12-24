@@ -510,11 +510,11 @@ pub fn select_search_engines(topic: &str, domain: &str) -> &'static str {
         || domain == "math-and-theory"
         || AI_KEYWORDS.iter().any(|kw| tl.contains(kw))
     {
-        "yahoo,arxiv,huggingface,hackernews,wikipedia"
+        "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
     } else if domain == "systems-and-hardware" || domain == "networking-and-protocols" {
-        "yahoo,arch linux wiki,hackernews,mankier,wikipedia"
+        "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
     } else {
-        "yahoo,hackernews,wikipedia"
+        "openalex,hackernews,mdn,stackoverflow,wikipedia"
     }
 }
 
@@ -6348,23 +6348,23 @@ mod tests {
     fn test_select_search_engines_by_domain_and_keywords() {
         assert_eq!(
             select_search_engines("Linux sched_ext scheduler tuning", "systems-and-hardware"),
-            "yahoo,arch linux wiki,hackernews,mankier,wikipedia"
+            "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
         );
         assert_eq!(
             select_search_engines("WireGuard MTU tuning", "networking-and-protocols"),
-            "yahoo,arch linux wiki,hackernews,mankier,wikipedia"
+            "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
         );
         assert_eq!(
             select_search_engines("FlashAttention quantization", "ai-and-ml"),
-            "yahoo,arxiv,huggingface,hackernews,wikipedia"
+            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
         );
         assert_eq!(
             select_search_engines("Kernel benchmark paper survey", "systems-and-hardware"),
-            "yahoo,arxiv,huggingface,hackernews,wikipedia"
+            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
         );
         assert_eq!(
             select_search_engines("Ghidra decompiler scripts", "security-and-re"),
-            "yahoo,hackernews,wikipedia"
+            "openalex,hackernews,mdn,stackoverflow,wikipedia"
         );
     }
 
@@ -8593,10 +8593,10 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             route_domain("Dual-GPU LLM Inference Quantization", "transformer vram"),
             "ai-and-ml"
         );
-        // Search engine selection includes arxiv/huggingface for agentic-engineering.
+        // Search engine selection includes openalex/arxiv/huggingface for agentic-engineering.
         assert_eq!(
             select_search_engines("Context engineering harness", "agentic-engineering"),
-            "yahoo,arxiv,huggingface,hackernews,wikipedia"
+            "openalex,arxiv,huggingface,hackernews,wikipedia,mdn"
         );
     }
 

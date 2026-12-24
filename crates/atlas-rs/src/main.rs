@@ -1,5 +1,5 @@
 use homelab_core::{
-    atomic_write, current_date_ymd, is_private_meta, missing_atlas_frontmatter_keys,
+    atomic_write, current_date_ymd, is_private_markdown_text, missing_atlas_frontmatter_keys,
     parse_frontmatter, validate_l3_frontmatter,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -455,7 +455,7 @@ fn lint_vault_with_strict_l3(
         let raw = read_text_lossy(&p);
         let (meta, body) = parse_frontmatter(&raw);
 
-        if is_private_meta(&meta) {
+        if is_private_markdown_text(&raw) {
             private_files.push(rel_str.clone());
         }
 
@@ -813,10 +813,10 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
         };
         let rel_path = rel.to_string_lossy().into_owned();
         let raw = read_text_capped(&p, MAX_SEARCH_FILE_BYTES);
-        let (meta, body) = parse_frontmatter(&raw);
-        if is_private_meta(&meta) {
+        if is_private_markdown_text(&raw) {
             continue;
         }
+        let (meta, body) = parse_frontmatter(&raw);
         let stem = p
             .file_stem()
             .and_then(|s| s.to_str())

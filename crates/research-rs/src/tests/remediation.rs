@@ -2827,3 +2827,92 @@ async fn test_w2b_axis4_summary_truncation_exec_budgets_no_repaired_chapters_lea
         );
     }
 }
+
+#[test]
+fn test_w3b_critic_schema_types_and_fence_trailing_prose_fail_closed() {
+    let invalid_schema_cases = [
+        r#"{"passed": "false", "issues": [], "summary": "string false"}"#,
+        r#"{"passed": "true", "issues": [], "summary": "string true"}"#,
+        r#"{"passed": 0, "issues": [], "summary": "int zero"}"#,
+        r#"{"passed": 1, "issues": [], "summary": "int one"}"#,
+        r#"{"passed": null, "issues": [], "summary": "null passed"}"#,
+        r#"{"passed": {}, "issues": []}"#,
+        r#"{"passed": true, "issues": "Claim [1] fabricates 99x", "summary": "string issues"}"#,
+        r#"{"passed": true, "issues": {"defect": "Claim [1] fabricates 99x"}}"#,
+        r#"{"passed": true, "issues": null}"#,
+        r#"{"passed": true, "issues": false}"#,
+        r#"{"passed": true, "issues": 1}"#,
+    ];
+    for payload in invalid_schema_cases {
+        let rep = parse_critique_response(payload);
+        assert!(
+            !rep.passed && rep.summary.starts_with("Unparseable critique response"),
+            "W3B-1 P1: invalid schema field type must fail closed as unparseable for {payload}: {rep:?}"
+        );
+    }
+
+    let trailing_fence_cases = [
+        "```json\n{\"passed\": true, \"issues\": [], \"summary\": \"ok\"}\n```\nActually claim [1] is fabricated.",
+        "```\n{\"passed\": true, \"issues\": []}\n``` trailing defect commentary",
+        "```json\n{\"passed\": true, \"issues\": []}\n```\n```\nClaim [1] fabricated\n```",
+    ];
+    for raw in trailing_fence_cases {
+        let rep = parse_critique_response(raw);
+        assert!(
+            !rep.passed && rep.summary.starts_with("Unparseable critique response"),
+            "W3B-1 P2: trailing non-whitespace prose after closing fence must fail closed for {raw:?}: {rep:?}"
+        );
+    }
+
+    let clean_fenced = "```json\n{\"passed\": true, \"issues\": [], \"summary\": \"Clean fenced JSON.\"}\n```  \n\t ";
+    let ok_rep = parse_critique_response(clean_fenced);
+    assert!(
+        ok_rep.passed && ok_rep.issues.is_empty(),
+        "valid fenced JSON with trailing whitespace only must still pass: {ok_rep:?}"
+    );
+}
+
+#[test]
+fn test_w3b_vault_readers_reject_adversarial_private_frontmatter() {
+    let dir = temp_vault_dir("w3b_priv_variants");
+    let research_dir = dir.join("20-research-and-literature");
+    fs::create_dir_all(&research_dir).unwrap();
+
+    let variants = [
+        (
+            "unclosed.md",
+            "\u{feff}---\nid: u1\ntitle: \"Unclosed\"\n## Sources\n[1] [Ref](https://example.com/a)\n",
+        ),
+        (
+            "flow.md",
+            "---\n{private: true, id: f1}\n---\n## Sources\n[1] [Ref](https://example.com/b)\n",
+        ),
+        (
+            "indented.md",
+            "---\nid: i1\nmeta:\n  private: true\n---\n## Sources\n[1] [Ref](https://example.com/c)\n",
+        ),
+        (
+            "quoted.md",
+            "---\nid: q1\n'private': \"true\"\n---\n## Sources\n[1] [Ref](https://example.com/d)\n",
+        ),
+    ];
+
+    for (name, body) in variants {
+        let rel = format!("20-research-and-literature/{name}");
+        let path = research_dir.join(name);
+        fs::write(&path, body).unwrap();
+
+        let cite_res = execute_cite(&path, CitationFormat::BibTeX);
+        assert!(
+            cite_res.as_ref().is_err_and(|e| e.contains("private note")),
+            "W3B-1 P1: execute_cite must fail closed as private note on {name}: {cite_res:?}"
+        );
+        let nov_res = read_safe_public_novelty_note(&dir, &rel, None, None);
+        assert!(
+            nov_res.is_none(),
+            "W3B-1 P1: novelty reader must skip private variant {name}: {nov_res:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

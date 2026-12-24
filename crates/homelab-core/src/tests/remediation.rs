@@ -189,3 +189,43 @@ fn test_r2a09_frontmatter_fences_allow_trailing_horizontal_whitespace() {
     assert_eq!(meta_eof.get("title").map(String::as_str), Some("Clean"));
     assert_eq!(body_eof, "");
 }
+
+#[test]
+fn test_w3b_private_frontmatter_parity_with_agy_core() {
+    let must_be_private = [
+        "---",
+        "\u{feff}--- \t\r\ntitle: Unclosed\r\n",
+        "---\ntitle: Truncated without closing fence\nBody line\n",
+        "\u{feff}---\n{private: true, id: x}\n---\nSecret\n",
+        "---\n{\"private\": true}\n---\nSecret\n",
+        "---\ntitle: Flow\nmeta: {id: 1, private: true}\n---\nSecret\n",
+        "---\nitems: [{'private': \"true\"}]\n---\nSecret\n",
+        "---\nmeta:\n  private: true\n---\nSecret\n",
+        "---\nmeta:\n\t- private: 'true' # comment\n---\nSecret\n",
+        "---\n'private': \"true\"\n---\nSecret\n",
+        "---\n\"PRIVATE\": \" TRUE \"\n---\nSecret\n",
+        "---\nprivate: true\nprivate: false\n---\nDuplicate key attempt\n",
+        "---\nprivate: \"true\n---\nMalformed unclosed quote\n",
+    ];
+    for doc in must_be_private {
+        assert!(
+            is_private_markdown_text(doc) && is_private_frontmatter(doc),
+            "W3B-1 P1: expected fail-closed private=true for:\n{doc:?}"
+        );
+    }
+
+    let must_be_public = [
+        "",
+        "\u{feff}# Normal Heading\nMentioning {private: true} in body.\n",
+        "---\ntitle: Public\nprivate: false\n---\nProse mentioning {private: true} and 'private': \"true\".\n",
+        "---\ntitle: Public\nnested:\n  private: false\n---\nBody\n",
+        "---\ntitle: Public\nsummary: \"Set private: true\"\nprivate: false\n---\nBody\n",
+        "---\nprivate_key_id: true\nprivate: false\n---\nBody\n",
+    ];
+    for doc in must_be_public {
+        assert!(
+            !is_private_markdown_text(doc) && !is_private_frontmatter(doc),
+            "W3B-1 P1: expected public=false for:\n{doc:?}"
+        );
+    }
+}

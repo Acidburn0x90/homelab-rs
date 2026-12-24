@@ -21,7 +21,8 @@ use homelab_core::{
     SYSTEM_PROMPT_NOVELTY_AUDITOR, SYSTEM_PROMPT_OUTLINE_ARCHITECT, SYSTEM_PROMPT_SCOUT_PLANNER,
     SYSTEM_PROMPT_SYNTHESIS_ANALYST, atomic_write, canonicalize_url, escape_yaml_str,
     evaluate_report_quality, extract_sources_from_markdown, format_citations, html_to_clean_text,
-    is_junk_host, is_private_meta, is_public_unicast_ip, parse_frontmatter, source_host_tier,
+    is_junk_host, is_private_markdown_text, is_public_unicast_ip, parse_frontmatter,
+    source_host_tier,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -1083,7 +1084,10 @@ fn strip_code_fence(s: &str) -> &str {
             .map(|idx| &after_open[idx + 1..])
             .unwrap_or(after_open);
         if let Some(end) = after_lang.rfind("```") {
-            return after_lang[..end].trim();
+            if after_lang[end + 3..].trim().is_empty() {
+                return after_lang[..end].trim();
+            }
+            return s;
         }
         return after_lang.trim();
     }
@@ -3126,10 +3130,13 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         }
         return unparseable();
     };
-    let has_schema = val.is_object()
-        && (val.get("passed").and_then(Value::as_bool).is_some()
-            || val.get("issues").and_then(Value::as_array).is_some());
-    if !has_schema {
+    let Some(obj) = val.as_object() else {
+        return unparseable();
+    };
+    if obj.get("passed").is_some_and(|v| !v.is_boolean())
+        || obj.get("issues").is_some_and(|v| !v.is_array())
+        || (!obj.contains_key("passed") && !obj.contains_key("issues"))
+    {
         return unparseable();
     }
 
@@ -3411,8 +3418,7 @@ fn read_safe_public_novelty_note(
         return None;
     }
     let content = fs::read_to_string(&cand_canon).ok()?;
-    let (fm, _) = parse_frontmatter(&content);
-    if is_private_meta(&fm) {
+    if is_private_markdown_text(&content) {
         return None;
     }
     Some((rel, content))
@@ -3558,13 +3564,13 @@ fn execute_cite(
     }
     let raw = fs::read_to_string(&canon)
         .map_err(|e| format!("failed to read '{}': {e}", note_path.display()))?;
-    let (fm, body) = parse_frontmatter(&raw);
-    if is_private_meta(&fm) {
+    if is_private_markdown_text(&raw) {
         return Err(format!(
             "refusing to export citations from private note '{}'",
             note_path.display()
         ));
     }
+    let (fm, body) = parse_frontmatter(&raw);
     let fallback_date = fm
         .get("updated")
         .map(|s| s.trim().to_string())

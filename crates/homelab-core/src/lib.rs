@@ -412,10 +412,17 @@ pub fn validate_l3_frontmatter(meta: &BTreeMap<String, String>) -> Result<(), Ve
     }
 }
 
+mod frontmatter_privacy;
+pub use frontmatter_privacy::{is_private_frontmatter, is_private_markdown_text};
+
 /// Returns `true` when frontmatter explicitly marks a note `private: true`.
 pub fn is_private_meta(meta: &BTreeMap<String, String>) -> bool {
-    meta.iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("private") && v.trim().eq_ignore_ascii_case("true"))
+    meta.iter().any(|(k, v)| {
+        k.trim()
+            .trim_matches(['\'', '"'])
+            .eq_ignore_ascii_case("private")
+            && v.trim().eq_ignore_ascii_case("true")
+    })
 }
 
 /// Escapes a string for safe inclusion inside double-quoted YAML scalar values.

@@ -207,3 +207,80 @@ ClassifiedTokenAlpha public content.\n";
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_w3b_atlas_search_and_lint_exclude_adversarial_private_frontmatter() {
+    let tmp = env::temp_dir().join(format!("atlas_rs_w3b_priv_{}", process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let priv_cases = [
+        (
+            "unclosed_bom.md",
+            "\u{feff}---\nid: u1\ntitle: \"ClassifiedOmegaToken Unclosed\"\nClassifiedOmegaToken secret.\n",
+        ),
+        (
+            "flow_yaml.md",
+            "---\n{private: true, id: f1, title: \"ClassifiedOmegaToken Flow\"}\n---\nClassifiedOmegaToken secret.\n",
+        ),
+        (
+            "flow_json.md",
+            "---\n{\"private\": true, \"title\": \"ClassifiedOmegaToken FlowJson\"}\n---\nClassifiedOmegaToken secret.\n",
+        ),
+        (
+            "indented_priv.md",
+            "---\nid: i1\ntitle: \"ClassifiedOmegaToken Indented\"\nmeta:\n  private: true\n---\nClassifiedOmegaToken secret.\n",
+        ),
+        (
+            "quoted_priv.md",
+            "---\nid: q1\ntitle: \"ClassifiedOmegaToken Quoted\"\n'private': \"true\"\n---\nClassifiedOmegaToken secret.\n",
+        ),
+    ];
+
+    for (name, content) in priv_cases {
+        fs::write(tmp.join(name), content).unwrap();
+    }
+
+    let public_ctrl = "---\n\
+id: pub1\n\
+title: \"ClassifiedOmegaToken Public\"\n\
+layer: L3\n\
+domain: ai\n\
+summary: \"Public summary\"\n\
+status: verified\n\
+private: false\n\
+updated: 2026-12-24\n\
+parents: []\n\
+cites: []\n\
+supports: []\n\
+contradicts: []\n\
+applies_to: []\n\
+confidence: 0.9\n\
+---\n\
+ClassifiedOmegaToken body mentioning {private: true} and 'private': \"true\" in prose.\n";
+    fs::write(tmp.join("public_ctrl.md"), public_ctrl).unwrap();
+
+    let hits = search_atlas(&tmp, "classifiedomegatoken", 20);
+    assert_eq!(
+        hits.len(),
+        1,
+        "W3B-1 P1: search_atlas must exclude all adversarial private frontmatter variants: {hits:?}"
+    );
+    assert_eq!(hits[0].rel_path, "public_ctrl.md");
+
+    let rep = lint_vault_with_strict_l3(&tmp, false, false, false);
+    for (name, _) in priv_cases {
+        assert!(
+            rep.private_files.iter().any(|p| p == name),
+            "W3B-1 P1: lint must classify {name} as private, got: {:?}",
+            rep.private_files
+        );
+    }
+    assert!(
+        !rep.private_files.iter().any(|p| p == "public_ctrl.md"),
+        "public_ctrl.md must not be classified as private: {:?}",
+        rep.private_files
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

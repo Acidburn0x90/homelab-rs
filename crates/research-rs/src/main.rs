@@ -375,7 +375,7 @@ fn acquire_exclusive_lock(_lock_path: &Path) -> std::io::Result<fs::File> {
     ))
 }
 
-const MAX_HISTORY_ENTRIES: usize = 100;
+const MAX_HISTORY_ENTRIES: usize = 250;
 
 fn append_deep_history(history_path: &Path, entry: &Value) {
     let lock_path = history_path
@@ -6460,10 +6460,10 @@ mod tests {
     }
 
     #[test]
-    fn test_append_deep_history_newest_first_capped_at_100() {
+    fn test_append_deep_history_newest_first_capped_at_250() {
         let dir = temp_vault_dir("deep_history");
         let history_path = dir.join("research_rs_history.json");
-        for i in 0..105 {
+        for i in 0..255 {
             append_deep_history(
                 &history_path,
                 &build_history_entry(
@@ -6483,12 +6483,12 @@ mod tests {
         }
         let entries: Vec<Value> =
             serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
-        assert_eq!(entries.len(), 100);
-        assert_eq!(entries[0]["id"], "deep-104");
-        assert_eq!(entries[0]["job_id"], "deep-104");
-        assert_eq!(entries[0]["label"], "Label 104");
+        assert_eq!(entries.len(), 250);
+        assert_eq!(entries[0]["id"], "deep-254");
+        assert_eq!(entries[0]["job_id"], "deep-254");
+        assert_eq!(entries[0]["label"], "Label 254");
         assert_eq!(entries[0]["source"], "cli");
-        assert_eq!(entries[99]["id"], "deep-5");
+        assert_eq!(entries[249]["id"], "deep-5");
         let _ = fs::remove_dir_all(&dir);
     }
 

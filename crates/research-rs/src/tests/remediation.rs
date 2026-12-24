@@ -188,19 +188,19 @@ fn test_rr01_history_caps_at_100_and_quarantines_corrupt_json() {
         "{not-valid-json-array"
     );
 
-    // 2. Cap aligns with Python MAX_HISTORY_ENTRIES = 100 (not 50).
-    for i in 1..115 {
+    // 2. Cap aligns with Python MAX_HISTORY_ENTRIES = 250.
+    for i in 1..265 {
         append_deep_history(&history_path, &json!({"id": format!("job-{i}")}));
     }
     let parsed: Vec<Value> =
         serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
     assert_eq!(
         parsed.len(),
-        100,
-        "RR-01 history cap must be 100, got {}",
+        250,
+        "RR-01 history cap must be 250, got {}",
         parsed.len()
     );
-    assert_eq!(parsed[0]["id"], "job-114");
+    assert_eq!(parsed[0]["id"], "job-264");
     assert!(dir.join("research_rs_history.lock").exists());
 
     let _ = fs::remove_dir_all(&dir);

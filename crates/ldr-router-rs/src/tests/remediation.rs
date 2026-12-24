@@ -351,3 +351,249 @@ async fn test_rr08_chat_completions_drops_semaphore_permit_during_retry_sleep() 
         "RR-08 handle_chat_completions must release active_permit before retry sleep"
     );
 }
+
+#[tokio::test]
+async fn test_single_candidate_circuit_open_probes_recovery_when_secondary_healthy() {
+    let primary_chats = Arc::new(AtomicU64::new(0));
+    let primary_chats_srv = primary_chats.clone();
+    let upstream_primary = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { (StatusCode::OK, r#"{"object":"list","data":[]}"#) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = primary_chats_srv.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"content":"recovered"}}]}"#,
+                    )
+                }
+            }),
+        );
+    let l_p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_p = l_p.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_p, upstream_primary).await;
+    });
+
+    let upstream_secondary = Router::new().route(
+        "/v1/models",
+        get(|| async { (StatusCode::OK, r#"{"object":"list","data":[]}"#) }),
+    );
+    let l_s = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_s = l_s.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_s, upstream_secondary).await;
+    });
+
+    let primary = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: format!("http://127.0.0.1:{port_p}/v1"),
+        model: "mistral5".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 60.0,
+        circuit_open_threshold: 2,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(1))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let now = Instant::now();
+    primary.mark_failure("HTTP 503", Some(503), now);
+    primary.mark_failure("HTTP 503", Some(503), now);
+    assert!(!primary.is_available(Instant::now()));
+
+    let secondary = Backend {
+        name: "mainpc-2060-qwen35".to_string(),
+        base_url: format!("http://127.0.0.1:{port_s}/v1"),
+        model: "qwen35".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 2,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(2))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    assert!(secondary.is_available(Instant::now()));
+
+    let state = AppState {
+        backends: vec![primary.clone(), secondary],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("probe-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{p_rt}/v1/chat/completions"))
+        .bearer_auth("probe-key")
+        .json(&json!({
+            "model": "mistral5",
+            "stream": false,
+            "messages": [{"role": "user", "content": "chapter synthesis"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "single-candidate circuit-open primary must probe recovery even when secondary is healthy; got {body}"
+    );
+    assert_eq!(primary_chats.load(Ordering::SeqCst), 1);
+    assert!(
+        primary.is_available(Instant::now()),
+        "successful recovery probe must close primary circuit"
+    );
+}
+
+#[tokio::test]
+async fn test_skipped_unavailable_candidate_records_diagnostic_in_errs_never_empty() {
+    assert_eq!(LLM_QUEUE_WAIT_TIMEOUT, Duration::from_secs(240));
+
+    let primary = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "mistral5".to_string(),
+        api_key: String::new(),
+        timeout_s: 2,
+        cooldown_s: 60.0,
+        circuit_open_threshold: 2,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(1))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    primary.mark_failure("HTTP 503", Some(503), Instant::now());
+    primary.mark_failure("HTTP 503", Some(503), Instant::now());
+
+    let secondary_dead = Backend {
+        name: "mainpc-2060-qwen35".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "qwen35".to_string(),
+        api_key: String::new(),
+        timeout_s: 2,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 2,
+        max_retries: 0,
+        semaphore: None,
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+
+    let hard_blocked = Backend {
+        name: "cloud-fallback".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "cloud-pro".to_string(),
+        api_key: "bad".to_string(),
+        timeout_s: 2,
+        cooldown_s: 300.0,
+        circuit_open_threshold: 1,
+        max_retries: 0,
+        semaphore: None,
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    hard_blocked.mark_failure("HTTP 401", Some(401), Instant::now());
+
+    let state = AppState {
+        backends: vec![primary, secondary_dead, hard_blocked],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("diag-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+
+    // 1) Multi-candidate auto routing: skipped circuit-open primary + failed secondary + skipped hard-blocked
+    let resp_auto = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{p_rt}/v1/chat/completions"))
+        .bearer_auth("diag-key")
+        .json(&json!({
+            "model": "auto",
+            "stream": false,
+            "messages": [{"role": "user", "content": "test"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_auto.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body_auto: Value = resp_auto.json().await.unwrap();
+    let details_auto = body_auto["error"]["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(!details_auto.is_empty());
+    assert!(
+        details_auto
+            .iter()
+            .any(|d| d.contains("mainpc-mistral5: circuit open")),
+        "expected circuit open diagnostic for skipped primary, got {details_auto:?}"
+    );
+    assert!(
+        details_auto
+            .iter()
+            .any(|d| d.contains("mainpc-2060-qwen35: probe failed")),
+        "expected probe failed diagnostic for secondary, got {details_auto:?}"
+    );
+
+    // 2) Explicit hard-blocked single candidate must also report reason instead of empty []
+    let resp_hb = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{p_rt}/v1/chat/completions"))
+        .bearer_auth("diag-key")
+        .json(&json!({
+            "model": "cloud-pro",
+            "stream": false,
+            "messages": [{"role": "user", "content": "test"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_hb.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body_hb: Value = resp_hb.json().await.unwrap();
+    let details_hb = body_hb["error"]["details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        details_hb
+            .iter()
+            .any(|d| d.contains("cloud-fallback: circuit open")),
+        "hard-blocked candidate must never emit empty details [], got {details_hb:?}"
+    );
+}
+
+#[test]
+fn test_is_healthcheck_arg_detection() {
+    assert!(is_healthcheck_arg(["ldr-router-rs", "--healthcheck"]));
+    assert!(!is_healthcheck_arg(["ldr-router-rs"]));
+    assert!(!is_healthcheck_arg(["ldr-router-rs", "--version"]));
+}

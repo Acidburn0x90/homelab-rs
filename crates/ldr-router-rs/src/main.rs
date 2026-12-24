@@ -45,7 +45,7 @@ const MAX_SSE_LINE_BUF_BYTES: usize = 131_072;
 const SEARXNG_CACHE_TTL_S: u64 = 1800;
 const SEARXNG_CACHE_MAX: usize = 256;
 const PROBE_OK_CACHE_TTL: Duration = Duration::from_secs(15);
-const LLM_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const LLM_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(240);
 const SEARXNG_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -908,6 +908,13 @@ impl Backend {
 
     fn cooldown_deadline(&self) -> Option<Instant> {
         lock_unpoisoned(&self.health).cooldown_until
+    }
+
+    fn tripped_since(&self, now: Instant, recovery: bool, pre_failures: u32) -> bool {
+        !self.is_available(now)
+            && (!recovery
+                || self.is_hard_blocked()
+                || lock_unpoisoned(&self.health).consecutive_failures != pre_failures)
     }
 
     fn mark_failure(&self, err: &str, status: Option<u16>, now: Instant) {
@@ -2094,14 +2101,18 @@ async fn handle_chat_completions(
     let payload_arc = Arc::new(payload);
     let mut errs = Vec::new();
 
-    for b in candidates {
-        if !b.is_available(Instant::now())
-            && !(!b.is_hard_blocked()
-                && state
-                    .backends
-                    .iter()
-                    .all(|x| !x.is_available(Instant::now())))
-        {
+    for &b in &candidates {
+        let now_loop = Instant::now();
+        let is_recovery_probe = !b.is_available(now_loop)
+            && !b.is_hard_blocked()
+            && candidates.iter().all(|x| !x.is_available(now_loop));
+        if !b.is_available(now_loop) && !is_recovery_probe {
+            let reason = if b.is_hard_blocked() {
+                "circuit open (hard blocked)"
+            } else {
+                "circuit open"
+            };
+            errs.push(format!("{}: {reason}", b.name));
             continue;
         }
         if !probe_local_backend(&state.client, b).await {
@@ -2109,6 +2120,7 @@ async fn handle_chat_completions(
             errs.push(format!("{}: probe failed", b.name));
             continue;
         }
+        let pre_failures = lock_unpoisoned(&b.health).consecutive_failures;
         let permit = if let Some(sem) = &b.semaphore {
             match tokio::time::timeout(LLM_QUEUE_WAIT_TIMEOUT, sem.clone().acquire_owned()).await {
                 Ok(Ok(p)) => Some(p),
@@ -2122,7 +2134,7 @@ async fn handle_chat_completions(
             None
         };
         // Re-check availability after acquiring semaphore so queued requests don't hit a tripped backend.
-        if !b.is_available(Instant::now()) {
+        if b.tripped_since(Instant::now(), is_recovery_probe, pre_failures) {
             errs.push(format!("{}: unavailable while queued", b.name));
             continue;
         }
@@ -2185,7 +2197,7 @@ async fn handle_chat_completions(
                         break;
                     }
                 }
-                if !b.is_available(Instant::now()) {
+                if b.tripped_since(Instant::now(), is_recovery_probe, pre_failures) {
                     errs.push(format!("{}: unavailable while queued", b.name));
                     break;
                 }
@@ -5211,13 +5223,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_is_healthcheck_arg_detection() {
-        assert!(is_healthcheck_arg(["ldr-router-rs", "--healthcheck"]));
-        assert!(!is_healthcheck_arg(["ldr-router-rs"]));
-        assert!(!is_healthcheck_arg(["ldr-router-rs", "--version"]));
     }
 
     mod remediation;

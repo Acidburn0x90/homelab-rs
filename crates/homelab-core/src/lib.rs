@@ -240,13 +240,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Returns `(key_value_map, body_slice)`.
 pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     let input = text.trim_start_matches('\u{feff}');
-    let after_open = if let Some(rest) = input.strip_prefix("---\r\n") {
-        rest
-    } else if let Some(rest) = input.strip_prefix("---\n") {
-        rest
-    } else {
+    let Some((first_line, after_open)) = input.split_once('\n') else {
         return (BTreeMap::new(), text);
     };
+    if first_line.trim_end_matches([' ', '\t', '\r']) != "---" {
+        return (BTreeMap::new(), text);
+    }
 
     let mut map = BTreeMap::new();
     let mut offset = 0usize;
@@ -256,7 +255,7 @@ pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
     for chunk in after_open.split_inclusive('\n') {
         let line = chunk.trim_end_matches(&['\r', '\n'][..]);
         offset += chunk.len();
-        if line == "---" {
+        if line.trim_end_matches([' ', '\t']) == "---" {
             closed = true;
             body = &after_open[offset..];
             break;
@@ -817,28 +816,12 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
                 return is_public_unicast_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            let is_nat64_wk = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
-            let is_v4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
-            let is_v4_translated = seg[0..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_iana_global_unicast = (seg[0] & 0xe000) == 0x2000;
+            let is_ietf_protocol = seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0;
+            let is_doc_2001 = seg[0] == 0x2001 && seg[1] == 0x0db8;
             let is_6to4 = seg[0] == 0x2002;
-            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
-            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
-            let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-                || is_nat64_wk
-                || is_nat64_local
-                || is_v4_compat
-                || is_v4_translated
-                || is_6to4
-                || is_teredo
-                || is_discard
-                || is_benchmark)
+            let is_doc_3fff = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0;
+            is_iana_global_unicast && !(is_ietf_protocol || is_doc_2001 || is_6to4 || is_doc_3fff)
         }
     }
 }

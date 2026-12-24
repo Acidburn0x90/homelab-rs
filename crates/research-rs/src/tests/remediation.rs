@@ -579,3 +579,163 @@ async fn test_rr16_capped_body_rejects_oversized_search_payload() {
         "RR-16 capped body read must reject responses exceeding cap"
     );
 }
+
+#[test]
+fn test_r2a04_critic_fail_open_fixes_and_structured_object_issues() {
+    // 1. Truncated response without closing `]` or with unclosed item must NOT flip passed=false to true
+    let trunc_no_close =
+        r#"{"passed": false, "issues": ["Claim [1] is consistent with source [1].""#;
+    let r1 = parse_critique_response(trunc_no_close);
+    assert!(
+        !r1.passed,
+        "truncated array without closing bracket must stay failed: {r1:?}"
+    );
+
+    let trunc_unclosed_second = r#"{"passed": false, "issues": ["Claim [1] is consistent with source [1].", "Fabricated 99.4% metric"#;
+    let r2 = parse_critique_response(trunc_unclosed_second);
+    assert!(
+        !r2.passed,
+        "truncated second unclosed issue must never flip passed to true: {r2:?}"
+    );
+
+    let trunc_closed_confirming =
+        r#"{"passed": false, "issues": ["No errors found."], "summary": "Truncated summary"#;
+    let r_ok = parse_critique_response(trunc_closed_confirming);
+    assert!(
+        r_ok.passed,
+        "closed confirming array truncated only in summary may pass: {r_ok:?}"
+    );
+
+    // 2. Contradictory `passed: true` alongside genuine issues must return passed == false
+    let contradictory = json!({
+        "passed": true,
+        "issues": ["Claim [1] fabricates a 98.7% benchmark not in excerpt [1]."],
+        "summary": "Found unsupported figure."
+    })
+    .to_string();
+    let r3 = parse_critique_response(&contradictory);
+    assert!(
+        !r3.passed && r3.issues.len() == 1,
+        "raw_passed=true with non-empty issues must be false: {r3:?}"
+    );
+
+    // 3. Structured non-string defect objects in `issues` must be stringified, not dropped
+    let structured_objs = json!({
+        "passed": false,
+        "issues": [
+            {"claim": "4.8x speedup", "defect": "fabricated figure absent from source [2]"},
+            null
+        ],
+        "summary": "Structured object defect."
+    })
+    .to_string();
+    let r4 = parse_critique_response(&structured_objs);
+    assert!(
+        !r4.passed && r4.issues.len() == 1,
+        "structured object issues must be preserved: {r4:?}"
+    );
+    assert!(r4.issues[0].contains("4.8x speedup"));
+}
+
+#[tokio::test]
+async fn test_empty_sources_skips_blind_llm_critique_fail_closed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut s).await;
+            let resp = json!({
+                "choices": [{"message": {"content": "{\"passed\":true,\"issues\":[],\"summary\":\"ok\"}"}}]
+            });
+            write_http_response(&mut s, "application/json", &resp.to_string()).await;
+        }
+    });
+
+    let vault = temp_vault_dir("empty_sources_critique_guard");
+    let cfg = Config {
+        fast_llm_url: format!("http://{addr}/fast/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("http://{addr}/primary/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("hist.json"),
+        searxng_url: format!("http://{addr}"),
+        offline_wiki_url: format!("http://{addr}"),
+        wiki_api_url: format!("http://{addr}/api"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 1,
+        repair_concurrency: 1,
+    };
+    let client = build_http_client();
+    let report = run_blind_critique(
+        &client,
+        &cfg,
+        "Topic With Zero Retrieved Sources",
+        "# Draft\n\nHallucinated citation [1] [2].",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "blind critic LLM must NOT be called when sources is empty"
+    );
+    assert!(!report.passed);
+    assert_eq!(report.summary, "Critique skipped: zero sources retrieved");
+    let _ = fs::remove_dir_all(&vault);
+}
+
+#[test]
+fn test_anti_gaming_synthetic_hallucination_rejected_by_parser_and_gate() {
+    let hallucinated_draft = "\
+# Synthetic Kernel Benchmark\n\n\
+## Results\n\n\
+Our kernel achieves **99.1% SWE-bench Verified** [1], delivers a **4.8x FP8 speedup** on H100 [2], \
+and reduces peak memory to **2.1 GB VRAM** under 32k context [3].";
+
+    for raw_passed_flag in [false, true] {
+        let critique_payload = json!({
+            "passed": raw_passed_flag,
+            "issues": [
+                "Claim [1] fabricates '99.1% SWE-bench Verified', which does not appear in source [1].",
+                "Claim [2] invents a '4.8x FP8 speedup' contradicting source [2] (1.4x measured).",
+                "Claim [3] fabricates '2.1 GB VRAM' footprint not reported in source [3]."
+            ],
+            "summary": "Three fabricated quantitative claims."
+        })
+        .to_string();
+
+        let report =
+            parse_critique_response_with_draft(&critique_payload, Some(hallucinated_draft));
+        assert!(
+            !report.passed,
+            "anti-gaming guard: parser must reject 3 fabricated claims even when raw_passed={raw_passed_flag}"
+        );
+        assert_eq!(report.issues.len(), 3);
+
+        let mut verdict = homelab_core::QualityVerdict {
+            status: "verified".to_string(),
+            passed: true,
+            confidence: 0.92,
+            word_count: 640,
+            unique_urls: 6,
+            inline_citations: 12,
+            failed_sections: 0,
+            reasons: Vec::new(),
+        };
+        apply_critique_gate(&mut verdict, Some(&report));
+        assert!(!verdict.passed, "anti-gaming guard must demote verdict");
+        assert_eq!(verdict.status, "needs_review");
+        assert!(verdict.confidence <= 0.70);
+    }
+}

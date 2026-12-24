@@ -136,3 +136,56 @@ fn test_pm02_bom_frontmatter_and_case_insensitive_private_meta() {
         "PM-02 must fail closed when any case-insensitive private key is true: {meta2:?}"
     );
 }
+
+#[test]
+fn test_r2a06_ipv6_strict_iana_global_unicast_allowlist() {
+    use std::net::IpAddr;
+
+    let must_reject = [
+        "fec0::1",
+        "fec0:0:0:ffff::1",
+        "3fff::1",
+        "3fff:0fff::1",
+        "2001:20::1",
+        "2001:1ff::1",
+        "5f00::1",
+        "64:ff9b::7f00:1",
+        "64:ff9b:1::1",
+        "100::1",
+        "2001:db8::1",
+        "2002:7f00:1::1",
+        "fc00::1",
+        "fe80::1",
+        "::1",
+        "ff02::1",
+    ];
+    for raw in must_reject {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(!is_public_unicast_ip(ip), "R2A-06 must reject {raw}");
+    }
+
+    let must_accept = [
+        "2001:200::1",
+        "2001:4860:4860::8888",
+        "2606:4700:4700::1111",
+        "3fff:1000::1",
+    ];
+    for raw in must_accept {
+        let ip: IpAddr = raw.parse().unwrap();
+        assert!(is_public_unicast_ip(ip), "R2A-06 must accept {raw}");
+    }
+}
+
+#[test]
+fn test_r2a09_frontmatter_fences_allow_trailing_horizontal_whitespace() {
+    let doc = "\u{feff}---   \t\r\nid: trailing-ws\r\nprivate: true\r\n--- \t \r\n# Heading\n";
+    let (meta, body) = parse_frontmatter(doc);
+    assert_eq!(meta.get("id").map(String::as_str), Some("trailing-ws"));
+    assert!(is_private_meta(&meta));
+    assert_eq!(body, "# Heading\n");
+
+    let eof_close = "---  \ntitle: \"Clean\"\n---\t ";
+    let (meta_eof, body_eof) = parse_frontmatter(eof_close);
+    assert_eq!(meta_eof.get("title").map(String::as_str), Some("Clean"));
+    assert_eq!(body_eof, "");
+}

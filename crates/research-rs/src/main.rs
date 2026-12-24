@@ -2860,6 +2860,8 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
     };
 
     let mut extracted = Vec::new();
+    let mut saw_closing_bracket = false;
+    let mut saw_unclosed_item = false;
     if let Some(issues_pos) = cleaned.find("\"issues\"")
         && let Some(bracket_rel) = cleaned[issues_pos..].find('[')
     {
@@ -2867,6 +2869,7 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
         let mut chars = arr_body.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == ']' {
+                saw_closing_bracket = true;
                 break;
             }
             if ch == '"' {
@@ -2895,6 +2898,7 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
                 if closed {
                     extracted.push(item);
                 } else {
+                    saw_unclosed_item = true;
                     break;
                 }
             }
@@ -2903,11 +2907,12 @@ fn recover_truncated_critique(cleaned: &str, draft: Option<&str>) -> Option<Crit
 
     let had_raw_issues = extracted.iter().any(|s| !s.trim().is_empty());
     let issues = dedup_issues(extracted, draft);
-    let effective_passed = if had_raw_issues && issues.is_empty() {
-        true
-    } else {
-        passed && issues.is_empty()
-    };
+    let effective_passed =
+        if saw_closing_bracket && !saw_unclosed_item && had_raw_issues && issues.is_empty() {
+            true
+        } else {
+            passed && issues.is_empty()
+        };
     let summary = if effective_passed {
         "Audit passed (response truncated before summary).".to_string()
     } else {
@@ -2970,8 +2975,11 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.to_string())
+        .filter_map(|v| match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        })
         .collect();
     let had_raw_issues = raw_issues.iter().any(|s| !s.trim().is_empty());
     let issues = dedup_issues(raw_issues, draft);
@@ -2983,7 +2991,7 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
     let passed = if had_raw_issues && issues.is_empty() {
         true
     } else {
-        raw_passed
+        raw_passed && issues.is_empty()
     };
 
     let summary = val
@@ -3215,6 +3223,13 @@ async fn run_blind_critique(
     synthesis_body: &str,
     sources: &[Source],
 ) -> CritiqueReport {
+    if sources.is_empty() {
+        return CritiqueReport {
+            passed: false,
+            issues: Vec::new(),
+            summary: "Critique skipped: zero sources retrieved".to_string(),
+        };
+    }
     let short_topic = short_topic_label(topic);
     let draft_trunc = truncate_chars(synthesis_body.trim(), 9500);
     let sources_trunc = build_budgeted_source_excerpts(sources, 14000);

@@ -1595,10 +1595,21 @@ async fn test_p0_3_arxiv_stopword_mirror_dedup_seeding_section_excerpt_and_anti_
     )
     .await;
     h_fetch.abort();
-    assert!(
-        pdf_excerpt.contains("CompactKV") && pdf_excerpt.contains("91.2% recall"),
-        "when /html/<id> 404s, pdftotext fallback must extract PDF text before falling back to /abs/, got: {pdf_excerpt}"
-    );
+    let pdftotext_available = std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok();
+    if pdftotext_available {
+        assert!(
+            pdf_excerpt.contains("CompactKV") && pdf_excerpt.contains("91.2% recall"),
+            "when /html/<id> 404s and pdftotext is available, must extract PDF text before /abs/, got: {pdf_excerpt}"
+        );
+    } else {
+        assert_eq!(
+            pdf_excerpt, "Abs fallback only.",
+            "when pdftotext is unavailable on host, must fall back gracefully to /abs/<id>, got: {pdf_excerpt}"
+        );
+    }
 
     // Part E: Anti-prompt-echoing synthesis prompt discipline.
     let sys_low = SYSTEM_PROMPT_SYNTHESIS_ANALYST.to_ascii_lowercase();

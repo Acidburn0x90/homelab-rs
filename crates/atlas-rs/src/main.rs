@@ -1,6 +1,6 @@
 use homelab_core::{
-    atomic_write, current_date_ymd, missing_atlas_frontmatter_keys, parse_frontmatter,
-    validate_l3_frontmatter,
+    atomic_write, current_date_ymd, is_private_meta, missing_atlas_frontmatter_keys,
+    parse_frontmatter, validate_l3_frontmatter,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -455,11 +455,7 @@ fn lint_vault_with_strict_l3(
         let raw = read_text_lossy(&p);
         let (meta, body) = parse_frontmatter(&raw);
 
-        if meta
-            .get("private")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
+        if is_private_meta(&meta) {
             private_files.push(rel_str.clone());
         }
 
@@ -818,10 +814,7 @@ fn search_atlas(atlas_dir: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
         let rel_path = rel.to_string_lossy().into_owned();
         let raw = read_text_capped(&p, MAX_SEARCH_FILE_BYTES);
         let (meta, body) = parse_frontmatter(&raw);
-        if meta
-            .get("private")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
+        if is_private_meta(&meta) {
             continue;
         }
         let stem = p
@@ -1414,152 +1407,5 @@ confidence: 0.95\n\
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn test_strict_l3_flags_invalid_l3_values_and_keeps_strict_backward_compatible() {
-        let tmp = env::temp_dir().join(format!("atlas_rs_strict_l3_{}", process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let valid_l3 = "---\n\
-id: \"2026-abcd1234-valid\"\n\
-title: \"Valid L3\"\n\
-layer: L3\n\
-domain: ai-and-ml\n\
-summary: \"Valid L3 summary.\"\n\
-status: verified\n\
-private: false\n\
-updated: 2026-12-23\n\
-parents: []\n\
-cites: []\n\
-supports: []\n\
-contradicts: []\n\
-applies_to: []\n\
-confidence: 0.92\n\
----\n\
-# Valid L3\n\nBody.\n";
-
-        let bad_l3 = "---\n\
-id: \"2026-abcd1234-bad\"\n\
-title: \"Legacy Bad L3\"\n\
-layer: L3\n\
-domain: ai-and-ml\n\
-summary: \"Has all 14 keys but invalid L3 values.\"\n\
-status: legacy_unknown\n\
-private: maybe\n\
-updated: 2025/01/01\n\
-parents: []\n\
-cites: []\n\
-supports: []\n\
-contradicts: []\n\
-applies_to: []\n\
-confidence: 1.5\n\
----\n\
-# Legacy Bad L3\n\nBody.\n";
-
-        let valid_l2 = "---\n\
-id: \"l2-router\"\n\
-title: \"L2 Router\"\n\
-layer: L2\n\
-domain: ai-and-ml\n\
-summary: \"L2 note should not be audited by strict-l3.\"\n\
-status: custom-l2-status\n\
-private: false\n\
-updated: 2026-12-23\n\
-parents: []\n\
-cites: []\n\
-supports: []\n\
-contradicts: []\n\
-applies_to: []\n\
-confidence: 0.9\n\
----\n\
-# L2 Router\n\nBody.\n";
-
-        fs::write(tmp.join("valid_l3.md"), valid_l3).unwrap();
-        fs::write(tmp.join("bad_l3.md"), bad_l3).unwrap();
-        fs::write(tmp.join("valid_l2.md"), valid_l2).unwrap();
-
-        // Backward-compatible default (--strict without --strict-l3) reports 0 errors.
-        let compat_report = lint_vault_with_strict_l3(&tmp, false, false, false);
-        assert!(
-            compat_report.errors.is_empty(),
-            "existing --strict behavior must remain backward-compatible, got: {:?}",
-            compat_report.errors
-        );
-
-        // --strict-l3 validates L3 values via homelab_core::validate_l3_frontmatter and skips L2.
-        let strict_l3_report = lint_vault_with_strict_l3(&tmp, false, false, true);
-        assert!(
-            strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("bad_l3.md") && e.contains("invalid status")),
-            "expected invalid status on bad_l3.md, got: {:?}",
-            strict_l3_report.errors
-        );
-        assert!(
-            strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("bad_l3.md") && e.contains("invalid boolean private")),
-            "expected invalid private on bad_l3.md, got: {:?}",
-            strict_l3_report.errors
-        );
-        assert!(
-            strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("bad_l3.md") && e.contains("invalid YYYY-MM-DD updated date")),
-            "expected invalid updated date on bad_l3.md, got: {:?}",
-            strict_l3_report.errors
-        );
-        assert!(
-            strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("bad_l3.md") && e.contains("invalid confidence")),
-            "expected invalid confidence on bad_l3.md, got: {:?}",
-            strict_l3_report.errors
-        );
-        assert!(
-            !strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("valid_l3.md")),
-            "valid_l3.md must pass --strict-l3: {:?}",
-            strict_l3_report.errors
-        );
-        assert!(
-            !strict_l3_report
-                .errors
-                .iter()
-                .any(|e| e.contains("valid_l2.md")),
-            "L2 notes must not be flagged by --strict-l3: {:?}",
-            strict_l3_report.errors
-        );
-
-        // Missing-key L3 note must report missing frontmatter keys once (no duplicate error).
-        let missing_key_l3 = valid_l3.replace("updated: 2026-12-23\n", "");
-        fs::write(tmp.join("missing_l3.md"), missing_key_l3).unwrap();
-        let dup_report = lint_vault_with_strict_l3(&tmp, false, false, true);
-        let missing_count = dup_report
-            .errors
-            .iter()
-            .filter(|e| e.contains("missing_l3.md") && e.contains("missing frontmatter keys"))
-            .count();
-        assert_eq!(
-            missing_count, 1,
-            "missing frontmatter keys should not be duplicated under --strict-l3: {:?}",
-            dup_report.errors
-        );
-
-        // CLI parser supports --strict-l3 independently of --strict.
-        let parsed = parse_lint_args(&["--strict-l3".to_string(), tmp.display().to_string()])
-            .unwrap()
-            .unwrap();
-        assert!(parsed.strict_l3);
-        assert!(!parsed.strict);
-        assert_eq!(parsed.vault, tmp);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
+    mod remediation;
 }

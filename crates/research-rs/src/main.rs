@@ -1,4 +1,5 @@
 mod federated;
+mod http_retry;
 use federated::{
     FederatedConfig, RetrievalStats, arxiv_html_url_for, dedup_and_merge_candidates,
     is_arxiv_html_url, provenance_boost, record_global_seen, route_federated_providers,
@@ -340,46 +341,107 @@ fn write_deep_progress(
 }
 
 #[cfg(unix)]
-fn acquire_exclusive_lock(lock_path: &Path) -> Option<fs::File> {
+fn acquire_exclusive_lock(lock_path: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::io::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_EX: i32 = 2;
-    if let Some(dir) = lock_path.parent() {
-        let _ = fs::create_dir_all(dir);
+    if let Some(dir) = lock_path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir)?;
     }
     let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(lock_path)
-        .ok()?;
+        .open(lock_path)?;
     // SAFETY: `file` owns a valid open descriptor and `LOCK_EX` is a valid flock operation.
     let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-    if rc == 0 { Some(file) } else { None }
+    if rc == 0 {
+        Ok(file)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(not(unix))]
-fn acquire_exclusive_lock(_lock_path: &Path) -> Option<fs::File> {
-    None
+fn acquire_exclusive_lock(_lock_path: &Path) -> std::io::Result<fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "flock unavailable",
+    ))
 }
+
+const MAX_HISTORY_ENTRIES: usize = 100;
 
 fn append_deep_history(history_path: &Path, entry: &Value) {
     let lock_path = history_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("research_rs_history.lock");
-    let _lock = acquire_exclusive_lock(&lock_path);
-    let mut entries: Vec<Value> = fs::read_to_string(history_path)
-        .ok()
-        .and_then(|txt| serde_json::from_str::<Vec<Value>>(&txt).ok())
-        .unwrap_or_default();
+    let _lock = match acquire_exclusive_lock(&lock_path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("[research-rs] failed to lock {}: {e}", lock_path.display());
+            None
+        }
+    };
+    let mut entries: Vec<Value> = match fs::read(history_path) {
+        Ok(raw) => match serde_json::from_slice::<Vec<Value>>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let fname = history_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("research_rs_history.json");
+                let corrupt_path = history_path.with_file_name(format!("{fname}.corrupt.{ts}"));
+                if let Err(re) = fs::rename(history_path, &corrupt_path) {
+                    eprintln!(
+                        "[research-rs] failed to quarantine corrupt history {} -> {}: {re} (parse: {e})",
+                        history_path.display(),
+                        corrupt_path.display()
+                    );
+                    return;
+                }
+                eprintln!(
+                    "[research-rs] quarantined corrupt history {} -> {}: {e}",
+                    history_path.display(),
+                    corrupt_path.display()
+                );
+                Vec::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            eprintln!(
+                "[research-rs] failed to read {}: {e}",
+                history_path.display()
+            );
+            return;
+        }
+    };
     entries.insert(0, entry.clone());
-    entries.truncate(50);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&entries) {
-        let _ = atomic_write(history_path, &bytes);
+    entries.truncate(MAX_HISTORY_ENTRIES);
+    match serde_json::to_vec_pretty(&entries) {
+        Ok(bytes) => {
+            if let Err(e) = atomic_write(history_path, &bytes) {
+                eprintln!(
+                    "[research-rs] atomic_write failed for {}: {e}",
+                    history_path.display()
+                );
+            }
+        }
+        Err(e) => eprintln!(
+            "[research-rs] failed to serialize {}: {e}",
+            history_path.display()
+        ),
     }
 }
 
@@ -710,29 +772,54 @@ async fn call_primary_llm(
     call_chat_completion(client, url, bearer, &payload, primary_llm_timeout()).await
 }
 
-fn process_sse_line(raw_line: &[u8], accum: &mut String) -> bool {
+fn process_sse_line(
+    raw_line: &[u8],
+    accum: &mut String,
+    saw_finish: &mut bool,
+) -> Result<bool, String> {
     let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
     let Ok(line) = std::str::from_utf8(line_bytes) else {
-        return false;
+        return Err("invalid UTF-8 in SSE stream line".to_string());
     };
     let Some(rest) = line.strip_prefix("data:") else {
-        return false;
+        return Ok(false);
     };
     let data = rest.trim();
     if data.is_empty() {
-        return false;
+        return Ok(false);
     }
     if data == "[DONE]" {
-        return true;
+        *saw_finish = true;
+        return Ok(true);
     }
-    if let Ok(val) = serde_json::from_str::<Value>(data)
-        && let Some(delta) = val
-            .pointer("/choices/0/delta/content")
+    let val = serde_json::from_str::<Value>(data)
+        .map_err(|e| format!("malformed JSON in SSE chunk: {e}"))?;
+    if let Some(err_v) = val.get("error")
+        && !err_v.is_null()
+    {
+        let msg = err_v
+            .get("message")
             .and_then(Value::as_str)
+            .or_else(|| err_v.as_str())
+            .unwrap_or("upstream SSE error");
+        return Err(format!(
+            "SSE error chunk: {}",
+            msg.chars().take(240).collect::<String>()
+        ));
+    }
+    if val
+        .pointer("/choices/0/finish_reason")
+        .is_some_and(|v| !v.is_null())
+    {
+        *saw_finish = true;
+    }
+    if let Some(delta) = val
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str)
     {
         accum.push_str(delta);
     }
-    false
+    Ok(false)
 }
 
 async fn call_chat_completion(
@@ -768,6 +855,7 @@ async fn call_chat_completion(
         let mut pending: Vec<u8> = Vec::new();
         let mut accum = String::new();
         let mut done = false;
+        let mut saw_finish = false;
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -782,9 +870,9 @@ async fn call_chat_completion(
                 pending.extend_from_slice(part);
                 if pending.last() == Some(&b'\n') {
                     let line_end = pending.len() - 1;
-                    let is_done = process_sse_line(&pending[..line_end], &mut accum);
+                    let res = process_sse_line(&pending[..line_end], &mut accum, &mut saw_finish);
                     pending.clear();
-                    if is_done {
+                    if res? {
                         done = true;
                         break;
                     }
@@ -795,9 +883,18 @@ async fn call_chat_completion(
             }
         }
         if !done && !pending.is_empty() {
-            let _ = process_sse_line(&pending, &mut accum);
+            done = process_sse_line(&pending, &mut accum, &mut saw_finish)?;
         }
-        return Ok(strip_think_blocks(&accum).trim().to_string());
+        if !done && !saw_finish {
+            return Err(format!(
+                "truncated SSE stream from {url} (missing [DONE] or finish_reason)"
+            ));
+        }
+        let cleaned = strip_think_blocks(&accum).trim().to_string();
+        if cleaned.is_empty() {
+            return Err(format!("empty SSE completion from {url}"));
+        }
+        return Ok(cleaned);
     }
     let val: Value = resp
         .json()
@@ -921,17 +1018,29 @@ async fn searxng_search(
         }
     }
 
-    let mut req = client.get(url).timeout(SEARCH_TIMEOUT);
-    if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(tok);
-    }
-    let resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    let tok = bearer_token.filter(|s| !s.is_empty());
+    let Some(bytes) = http_retry::send_get_capped_with_retry(
+        "searxng",
+        SEARCH_TIMEOUT,
+        http_retry::MAX_SEARCH_BODY_BYTES,
+        || {
+            let mut req = client.get(url.clone()).timeout(SEARCH_TIMEOUT);
+            if let Some(t) = tok {
+                req = req.bearer_auth(t);
+            }
+            req
+        },
+    )
+    .await
+    else {
+        return Vec::new();
     };
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("[research-rs] searxng JSON parse error: {e}");
+            return Vec::new();
+        }
     };
     let Some(results) = val.get("results").and_then(Value::as_array) else {
         return Vec::new();
@@ -1824,7 +1933,15 @@ async fn fetch_page_bytes_url_with_addr_policy(
                 return None;
             }
             let loc = r.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
-            current_url = current_url.join(loc).ok()?;
+            let next_url = current_url.join(loc).ok()?;
+            let mut next_cmp = next_url.clone();
+            next_cmp.set_fragment(None);
+            let mut cur_cmp = current_url.clone();
+            cur_cmp.set_fragment(None);
+            if next_url == current_url || next_cmp == cur_cmp {
+                return None;
+            }
+            current_url = next_url;
             continue;
         }
         if !r.status().is_success() {
@@ -2320,6 +2437,53 @@ fn is_negated_caveat_clause(clause: &str) -> bool {
     DRAFT_NEGATION_MARKERS.iter().any(|m| clause.contains(m))
 }
 
+fn is_explicit_negated_quote(span: &str) -> bool {
+    const EXPLICIT_QUOTE_MARKERS: &[&str] = &[
+        "is unsupported",
+        "are unsupported",
+        "was unsupported",
+        "were unsupported",
+        "unsupported and removed",
+        "removed as unsupported",
+        "remains unsupported",
+        "not supported",
+        "no verified source",
+        "no source supports",
+        "no sources support",
+        "no source verifies",
+        "no evidence supports",
+        "do not support",
+        "does not support",
+        "do not report",
+        "does not report",
+        "do not provide",
+        "does not provide",
+        "do not specify",
+        "does not specify",
+        "do not establish",
+        "does not establish",
+        "not established",
+        "is unestablished",
+        "are unestablished",
+        "remains unestablished",
+        "not verified",
+        "is unverified",
+        "are unverified",
+        "was unverified",
+        "were unverified",
+        "remains unverified",
+        "is unsubstantiated",
+        "are unsubstantiated",
+        "is retracted",
+        "are retracted",
+        "was retracted",
+        "were retracted",
+        "cannot establish",
+        "cannot be verified",
+    ];
+    EXPLICIT_QUOTE_MARKERS.iter().any(|m| span.contains(m))
+}
+
 fn is_negated_caveat_critique_line(issue: &str, low: &str) -> bool {
     const CAVEAT_OVERRIDE_MARKERS: &[&str] = &[
         "however",
@@ -2342,20 +2506,37 @@ fn is_negated_caveat_critique_line(issue: &str, low: &str) -> bool {
         "still states",
         "nonetheless",
         "actually",
+        "presents ",
+        "present ",
+        "presented ",
+        "treats ",
+        "treat ",
+        "treated ",
+        "as established",
+        "as fact",
+        "as verified",
+        "as supported",
+        "as proven",
+        "as true",
+        "without support",
+        "without evidence",
+        "without citation",
     ];
     if CAVEAT_OVERRIDE_MARKERS.iter().any(|m| low.contains(m)) {
         return false;
     }
 
-    // Pattern 1: Critic explicitly quotes a retracted/negated caveat span as an issue.
-    if extract_quoted_spans(issue)
-        .iter()
-        .any(|span| is_negated_caveat_clause(span))
-    {
+    let quoted = extract_quoted_spans(issue);
+    // Pattern 1: Critic explicitly quotes a retracted/negated caveat clause (and no positive quote).
+    if !quoted.is_empty() && quoted.iter().all(|span| is_explicit_negated_quote(span)) {
         return true;
     }
+    if !quoted.is_empty() {
+        return false;
+    }
 
-    // Pattern 2: Critic paraphrases a draft-attributed explicit negation/retraction caveat.
+    // Pattern 2: Critic paraphrases a draft-attributed explicit negation/retraction caveat
+    // without an intervening clause boundary (e.g. ", which is unsupported" is a real defect).
     const DRAFT_ATTRIB_MARKERS: &[&str] = &[
         "draft states",
         "draft notes",
@@ -2406,10 +2587,32 @@ fn is_negated_caveat_critique_line(issue: &str, low: &str) -> bool {
         "excerpts do not",
         "sources do not",
     ];
-    DRAFT_ATTRIB_MARKERS.iter().any(|m| low.contains(m))
-        && STANDALONE_NEGATED_CAVEAT_MARKERS
-            .iter()
-            .any(|m| low.contains(m))
+    for attr in DRAFT_ATTRIB_MARKERS {
+        if let Some(attr_pos) = low.find(attr) {
+            let after_attr = &low[attr_pos + attr.len()..];
+            for cav in STANDALONE_NEGATED_CAVEAT_MARKERS {
+                if let Some(cav_rel) = after_attr.find(cav) {
+                    let between = &after_attr[..cav_rel];
+                    let has_boundary = between.contains([',', ';', ':', '('])
+                        || [
+                            "—",
+                            "--",
+                            " - ",
+                            " which ",
+                            " this ",
+                            " leaving ",
+                            " making ",
+                        ]
+                        .iter()
+                        .any(|b| between.contains(b));
+                    if !has_boundary {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_draft_negated_caveat_false_positive(draft: &str, issue: &str) -> bool {
@@ -2457,23 +2660,25 @@ fn is_draft_negated_caveat_false_positive(draft: &str, issue: &str) -> bool {
     }
 
     let quoted = extract_quoted_spans(issue);
-    let quoted_matched: Vec<&String> = clauses
-        .iter()
-        .filter(|cl| quoted.iter().any(|a| contains_boundary_token(cl, a)))
-        .collect();
-    if !quoted_matched.is_empty() {
-        return quoted_matched.iter().all(|cl| is_negated_caveat_clause(cl));
-    }
-
     let metrics = extract_metric_anchors(issue);
-    let metric_matched: Vec<&String> = clauses
-        .iter()
-        .filter(|cl| metrics.iter().any(|a| contains_boundary_token(cl, a)))
-        .collect();
-    if metric_matched.is_empty() {
+    if quoted.is_empty() && metrics.is_empty() {
         return false;
     }
-    metric_matched.iter().all(|cl| is_negated_caveat_clause(cl))
+    let all_anchors_matched = quoted
+        .iter()
+        .chain(metrics.iter())
+        .all(|a| clauses.iter().any(|cl| contains_boundary_token(cl, a)));
+    if !all_anchors_matched {
+        return false;
+    }
+    let matched: Vec<&String> = clauses
+        .iter()
+        .filter(|cl| {
+            quoted.iter().any(|a| contains_boundary_token(cl, a))
+                || metrics.iter().any(|a| contains_boundary_token(cl, a))
+        })
+        .collect();
+    !matched.is_empty() && matched.iter().all(|cl| is_negated_caveat_clause(cl))
 }
 
 fn is_non_defect_critique_line(issue: &str) -> bool {
@@ -2734,16 +2939,31 @@ fn parse_critique_response_with_draft(raw: &str, draft: Option<&str>) -> Critiqu
         }
     });
 
+    let unparseable = || CritiqueReport {
+        passed: false,
+        issues: Vec::new(),
+        summary: if cleaned.is_empty() {
+            "Unparseable critique response.".to_string()
+        } else {
+            format!("Unparseable critique response: {cleaned}")
+        },
+    };
+
     let Some(val) = parsed else {
         if let Some(recovered) = recover_truncated_critique(cleaned, draft) {
             return recovered;
         }
-        return CritiqueReport {
-            passed: true,
-            issues: Vec::new(),
-            summary: cleaned.to_string(),
-        };
+        return unparseable();
     };
+    let has_schema = val.is_object()
+        && (val.get("passed").and_then(Value::as_bool).is_some()
+            || val.get("issues").and_then(Value::as_array).is_some());
+    if !has_schema {
+        if let Some(recovered) = recover_truncated_critique(cleaned, draft) {
+            return recovered;
+        }
+        return unparseable();
+    }
 
     let raw_issues: Vec<String> = val
         .get("issues")
@@ -2826,12 +3046,23 @@ fn apply_critique_gate(quality: &mut QualityVerdict, critique: Option<&CritiqueR
     let Some(c) = critique else {
         return;
     };
+    if c.summary.starts_with("Critique skipped:") {
+        return;
+    }
+    if c.summary.starts_with("Unparseable critique response") {
+        quality.confidence = (quality.confidence - 0.15).clamp(0.10, 1.0);
+        if quality.status == "verified" {
+            quality.status = "needs_review".to_string();
+            quality.passed = false;
+        }
+        return;
+    }
     let genuine_issues = c
         .issues
         .iter()
         .filter(|iss| !is_non_defect_critique_line(iss))
         .count();
-    if c.passed || genuine_issues == 0 || c.summary.starts_with("Critique skipped:") {
+    if c.passed || genuine_issues == 0 {
         return;
     }
     let penalty = 0.08 * genuine_issues as f64;
@@ -2956,7 +3187,11 @@ fn resolve_dossier_destination(
                 .join(file_name),
             "inbox".to_string(),
             "[[00-ATLAS|Atlas]]".to_string(),
-            "needs_review",
+            if quality_status == "failed" {
+                "failed"
+            } else {
+                "needs_review"
+            },
         )
     }
 }
@@ -6225,10 +6460,10 @@ mod tests {
     }
 
     #[test]
-    fn test_append_deep_history_newest_first_capped_at_50() {
+    fn test_append_deep_history_newest_first_capped_at_100() {
         let dir = temp_vault_dir("deep_history");
         let history_path = dir.join("research_rs_history.json");
-        for i in 0..55 {
+        for i in 0..105 {
             append_deep_history(
                 &history_path,
                 &build_history_entry(
@@ -6248,12 +6483,12 @@ mod tests {
         }
         let entries: Vec<Value> =
             serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
-        assert_eq!(entries.len(), 50);
-        assert_eq!(entries[0]["id"], "deep-54");
-        assert_eq!(entries[0]["job_id"], "deep-54");
-        assert_eq!(entries[0]["label"], "Label 54");
+        assert_eq!(entries.len(), 100);
+        assert_eq!(entries[0]["id"], "deep-104");
+        assert_eq!(entries[0]["job_id"], "deep-104");
+        assert_eq!(entries[0]["label"], "Label 104");
         assert_eq!(entries[0]["source"], "cli");
-        assert_eq!(entries[49]["id"], "deep-5");
+        assert_eq!(entries[99]["id"], "deep-5");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7307,9 +7542,9 @@ mod tests {
 
         let bad = "Plain prose without JSON payload.";
         let c3 = parse_critique_response(bad);
-        assert!(c3.passed);
+        assert!(!c3.passed);
         assert!(c3.issues.is_empty());
-        assert_eq!(c3.summary, "Plain prose without JSON payload.");
+        assert!(c3.summary.contains("Plain prose without JSON payload."));
 
         let truncated = r#"{"passed": false, "issues": ["Claim [1] unsupported", "claim [1] unsupported", "Issue 2", "Issue 3", "Issue 4", "Issue 5", "Issue 6", "Cut off"#;
         let c4 = parse_critique_response(truncated);
@@ -9125,7 +9360,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         );
         assert_eq!(d_draft, "inbox");
         assert_eq!(parent_draft, "[[00-ATLAS|Atlas]]");
-        assert_eq!(st_draft, "needs_review");
+        assert_eq!(st_draft, "failed");
 
         let (p_ver, d_ver, parent_ver, st_ver) =
             resolve_dossier_destination(&vault, "agentic-engineering", file_name, "verified");
@@ -9722,266 +9957,5 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         );
     }
 
-    #[test]
-    fn test_negated_caveat_critic_filtering_standalone_and_draft_aware() {
-        // 1. Standalone critic-echoed negated/retracted caveats are filtered out.
-        let standalone = json!({
-            "passed": false,
-            "issues": [
-                "Draft states \"figure 86.2% is unsupported\" in the benchmark table.",
-                "Draft explicitly notes that no verified source supports the 14 GB footprint.",
-                "Synthesis states that the 3.3x speedup figure is unsupported and removed.",
-                "Claim [2] cites unsupported 95% SWE-bench figure.",
-                "Draft states \"no verified source supports 86.2%\" when source [1] explicitly reports 86.2%.",
-                "Draft states 86.2% is unsupported, contradicting source [2] which confirms 86.2%."
-            ],
-            "summary": "Mixed findings."
-        })
-        .to_string();
-        let parsed = parse_critique_response(&standalone);
-        assert!(!parsed.passed);
-        assert_eq!(
-            parsed.issues.len(),
-            3,
-            "expected 3 genuine defects after filtering standalone negated caveats, got: {:?}",
-            parsed.issues
-        );
-        assert!(parsed.issues.iter().any(|s| s.contains("95% SWE-bench")));
-        assert!(parsed.issues.iter().any(|s| s.contains("when source [1]")));
-        assert!(
-            parsed
-                .issues
-                .iter()
-                .any(|s| s.contains("contradicting source [2]"))
-        );
-
-        // 2. Draft-aware filtering catches Wave 11E negation-blind fabrication false positives.
-        let clean_caveated_draft = "\
-# AutoManual vs AutoMem\n\n\
-| Benchmark | Value | Verdict | Source |\n\
-|---|---|---|---|\n\
-| AutoManual ALFWorld | **97.4%** | Reported result; the separate **86.2%** figure is unsupported | [5] |\n\n\
-AutoManual reaches **97.4% on ALFWorld with one demonstration**, but the supplied excerpts do not specify the model used for this result or report the **86.2%** figure [5].\n\
-Accordingly, the previously stated 14 GB FP16 baseline, 7 GB INT8 footprint, and 3.3× speedup are unsupported and removed [2][3].";
-
-        let wave11e_false_positives = json!({
-            "passed": false,
-            "issues": [
-                "Fabricates '86.2%' figure for AutoManual ALFWorld success not present in any excerpt.",
-                "Draft claims '14 GB FP16 baseline' and '7 GB INT8 footprint' are unsupported as excerpts [2][3] only show code structure without numerical results.",
-                "Invents 3.3x speedup figure not present in provided excerpts."
-            ],
-            "summary": "Three unsupported figures."
-        })
-        .to_string();
-        let filtered_clean = parse_critique_response_with_draft(
-            &wave11e_false_positives,
-            Some(clean_caveated_draft),
-        );
-        assert!(
-            filtered_clean.passed,
-            "all negated-caveat false positives must filter to passed=true: {:?}",
-            filtered_clean
-        );
-        assert!(filtered_clean.issues.is_empty());
-
-        // 3. Zero false negatives: positively asserted figures in the same sentence or mixed chapters MUST stay flagged.
-        let positive_flag = json!({
-            "passed": false,
-            "issues": [
-                "Fabricates '97.4%' figure not present in any excerpt."
-            ],
-            "summary": "Unsupported metric."
-        })
-        .to_string();
-        let kept_positive =
-            parse_critique_response_with_draft(&positive_flag, Some(clean_caveated_draft));
-        assert!(!kept_positive.passed);
-        assert_eq!(kept_positive.issues.len(), 1);
-
-        let mixed_draft = "\
-## Chapter 1\n\
-AutoManual achieves **86.2%** on ALFWorld [1].\n\
-## Chapter 2\n\
-The separate **86.2%** figure is unsupported [2].";
-        let mixed_issue = json!({
-            "passed": false,
-            "issues": [
-                "Fabricates '86.2%' figure not present in any excerpt."
-            ],
-            "summary": "Fabricated metric."
-        })
-        .to_string();
-        let kept_mixed = parse_critique_response_with_draft(&mixed_issue, Some(mixed_draft));
-        assert!(
-            !kept_mixed.passed && kept_mixed.issues.len() == 1,
-            "positive occurrence in chapter 1 must prevent filtering even if chapter 2 retracts it"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_run_brief_and_deep_domain_override_and_negated_caveat_no_demotion() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let Some((_method, target, body)) = read_http_request(&mut stream).await else {
-                        return;
-                    };
-                    if target.starts_with("/primary/v1/chat/completions") {
-                        let content = make_long_prose(
-                            "Empirical analysis confirms 97.4% accuracy, while the separate **86.2%** figure is unsupported. \
-                             Accordingly, the previously stated 14 GB FP16 baseline and 7 GB INT8 footprint are unsupported and removed. \
-                             No verified source supports the 3.3× speedup claim.",
-                            &[1, 2, 3],
-                        );
-                        let resp = json!({ "choices": [{"message": {"content": content}}] });
-                        write_http_response(&mut stream, "application/json", &resp.to_string())
-                            .await;
-                    } else if target.starts_with("/fast/v1/chat/completions") {
-                        let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
-                        let prompt = req_json
-                            .pointer("/messages/1/content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let content = if prompt.starts_with("[Critique]") {
-                            json!({
-                                "passed": false,
-                                "issues": [
-                                    "Fabricates '86.2%' figure not present in any excerpt.",
-                                    "Draft claims '14 GB FP16 baseline' and '7 GB INT8 footprint' are unsupported as excerpts provide no numerical results.",
-                                    "Draft explicitly notes that no verified source supports the 3.3x speedup claim."
-                                ],
-                                "summary": "Three negation-blind flags."
-                            })
-                            .to_string()
-                        } else if prompt.contains("chapter titles") {
-                            json!(["Architecture", "Evaluation"]).to_string()
-                        } else if prompt.contains("Executive Summary") {
-                            "Summary confirms 97.4% result [1][2]; the separate 86.2% figure is unsupported and no verified source supports the 3.3× claim."
-                                .to_string()
-                        } else if prompt.contains("search queries") {
-                            json!(["zfs kernel benchmark q1", "zfs kernel benchmark q2"])
-                                .to_string()
-                        } else if prompt
-                            .contains("concise, technically accurate cited research brief")
-                        {
-                            make_long_prose(
-                                "Brief notes the separate **86.2%** figure is unsupported; the previously stated 14 GB FP16 baseline and 7 GB INT8 footprint are unsupported and removed.",
-                                &[1, 2],
-                            )
-                        } else {
-                            "- Extracted benchmark evidence [1] [2].".to_string()
-                        };
-                        let resp = json!({ "choices": [{"message": {"content": content}}] });
-                        write_http_response(&mut stream, "application/json", &resp.to_string())
-                            .await;
-                    } else if target.starts_with("/search") {
-                        let resp = json!({
-                            "results": [
-                                {"url": "https://arxiv.org/abs/2607.01224", "title": "Kernel ZFS Benchmark Study 1", "content": "ZFS kernel evaluation 97.4%."},
-                                {"url": "https://github.com/org/zfs-bench", "title": "Kernel ZFS Benchmark Repo 2", "content": "ZFS kernel harness benchmarks."},
-                                {"url": "https://lwn.net/Articles/999999/", "title": "Kernel ZFS Benchmark Notes 3", "content": "Linux kernel ZFS tuning details."}
-                            ]
-                        });
-                        write_http_response(&mut stream, "application/json", &resp.to_string())
-                            .await;
-                    } else {
-                        write_http_response(&mut stream, "text/plain", "not found").await;
-                    }
-                });
-            }
-        });
-
-        let vault = temp_vault_dir("domain_override_negated_critic");
-        let cfg = Config {
-            fast_llm_url: format!("{base}/fast/v1/chat/completions"),
-            fast_model: "mock-fast".into(),
-            fast_llm_api_key: None,
-            primary_llm_url: format!("{base}/primary/v1/chat/completions"),
-            primary_model: "mock-primary".into(),
-            primary_llm_api_key: None,
-            router_url: None,
-            router_api_key: None,
-            status_path: vault.join("research_rs_live.json"),
-            history_path: vault.join("research_rs_history.json"),
-            searxng_url: base.clone(),
-            offline_wiki_url: base.clone(),
-            wiki_api_url: format!("{base}/api/search"),
-            atlas_dir: vault.clone(),
-            max_repair_chapters: 2,
-            repair_concurrency: 1,
-        };
-        let client = build_http_client();
-
-        // Topic heuristically routes to systems-and-hardware, but --domain overrides to agentic-engineering.
-        let topic = "Linux Kernel OpenZFS NVMe Benchmark";
-        assert_eq!(route_domain(topic, ""), "systems-and-hardware");
-
-        let brief_out = run_brief(
-            &client,
-            &cfg,
-            topic,
-            3,
-            Some("agentic-engineering"),
-            true,
-            false,
-        )
-        .await;
-        assert_eq!(brief_out.domain, "agentic-engineering");
-        let brief_crit = brief_out.critique.expect("brief critique expected");
-        assert!(
-            brief_crit.passed && brief_crit.issues.is_empty(),
-            "negated caveats in brief must not fail critique: {:?}",
-            brief_crit
-        );
-
-        let deep_out = run_deep(
-            &client,
-            &cfg,
-            topic,
-            None,
-            &vault,
-            2,
-            Some("agentic-engineering"),
-            Some("domain-override-1"),
-            None,
-            None,
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-        server.abort();
-
-        assert_eq!(deep_out.domain, "agentic-engineering");
-        assert_eq!(
-            deep_out.quality.status, "verified",
-            "clean dossier with only negated-caveat critic flags must stay verified, not needs_review: {:?}",
-            deep_out.quality
-        );
-        assert!(deep_out.quality.passed);
-        let deep_crit = deep_out.critique.expect("deep critique expected");
-        assert!(deep_crit.passed && deep_crit.issues.is_empty());
-        assert!(
-            deep_out
-                .note_path
-                .contains("20-research-and-literature/agentic-engineering/papers/"),
-            "overridden domain must govern dossier destination: {}",
-            deep_out.note_path
-        );
-        let note_text = fs::read_to_string(&deep_out.note_path).unwrap();
-        let (fm, _) = parse_frontmatter(&note_text);
-        assert_eq!(
-            fm.get("domain").map(String::as_str),
-            Some("agentic-engineering")
-        );
-        let _ = fs::remove_dir_all(&vault);
-    }
+    mod remediation;
 }

@@ -1,4 +1,5 @@
 use crate::SearchCandidate;
+use crate::http_retry::{MAX_SEARCH_BODY_BYTES, send_get_capped_with_retry};
 use homelab_core::{canonicalize_url, html_to_clean_text, is_junk_host, source_host_tier};
 use reqwest::Client;
 use serde::Serialize;
@@ -1212,22 +1213,24 @@ pub(crate) async fn openalex_search(
         }
     }
 
-    let resp = match client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            polite_user_agent(cfg.openalex_mailto.as_deref()),
-        )
-        .timeout(cfg.timeout)
-        .send()
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("openalex", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    else {
+        return Vec::new();
     };
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("[research-rs] openalex JSON parse error: {e}");
+            return Vec::new();
+        }
     };
     let Some(results) = val.get("results").and_then(Value::as_array) else {
         return Vec::new();
@@ -1330,20 +1333,20 @@ pub(crate) async fn arxiv_search(
             .append_pair("sortOrder", "descending");
     }
 
-    let resp = match client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            polite_user_agent(cfg.openalex_mailto.as_deref()),
-        )
-        .timeout(cfg.timeout)
-        .send()
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("arxiv", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    else {
+        return Vec::new();
     };
-    let Ok(xml) = resp.text().await else {
+    let Ok(xml) = String::from_utf8(bytes) else {
+        eprintln!("[research-rs] arxiv UTF-8 decode error");
         return Vec::new();
     };
     parse_arxiv_atom(&xml)
@@ -1374,22 +1377,24 @@ pub(crate) async fn crossref_search(
         }
     }
 
-    let resp = match client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            polite_user_agent(cfg.openalex_mailto.as_deref()),
-        )
-        .timeout(cfg.timeout)
-        .send()
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("crossref", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    else {
+        return Vec::new();
     };
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("[research-rs] crossref JSON parse error: {e}");
+            return Vec::new();
+        }
     };
     let Some(items) = val.pointer("/message/items").and_then(Value::as_array) else {
         return Vec::new();
@@ -1535,22 +1540,24 @@ pub(crate) async fn hn_algolia_search(
             .append_pair("hitsPerPage", "20");
     }
 
-    let resp = match client
-        .get(url)
-        .header(
-            reqwest::header::USER_AGENT,
-            polite_user_agent(cfg.openalex_mailto.as_deref()),
-        )
-        .timeout(cfg.timeout)
-        .send()
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("hn_algolia", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    else {
+        return Vec::new();
     };
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("[research-rs] hn_algolia JSON parse error: {e}");
+            return Vec::new();
+        }
     };
     let Some(hits) = val.get("hits").and_then(Value::as_array) else {
         return Vec::new();
@@ -1648,24 +1655,26 @@ pub(crate) async fn brave_search(
         qp.append_pair("q", query).append_pair("count", "20");
     }
 
-    let resp = match client
-        .get(url)
-        .header("X-Subscription-Token", api_key)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(
-            reqwest::header::USER_AGENT,
-            polite_user_agent(cfg.openalex_mailto.as_deref()),
-        )
-        .timeout(cfg.timeout)
-        .send()
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("brave", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header("X-Subscription-Token", api_key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+    else {
+        return Vec::new();
     };
-    let val: Value = match resp.json().await {
+    let val: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            eprintln!("[research-rs] brave JSON parse error: {e}");
+            return Vec::new();
+        }
     };
     let Some(results) = val.pointer("/web/results").and_then(Value::as_array) else {
         return Vec::new();
@@ -3987,126 +3996,5 @@ mod tests {
         assert_eq!(concise_academic_query("the and for with", 3), "the and for");
     }
 
-    #[tokio::test]
-    async fn test_adversarial_partial_provider_failure_timeout_malformed_and_empty() {
-        // Malformed XML / truncated Atom / broken JSON / empty results never panic.
-        assert!(parse_arxiv_atom("").is_empty());
-        assert!(parse_arxiv_atom("<feed><entry><id>unclosed").is_empty());
-        assert!(parse_arxiv_atom("<feed><entry><title>No ID</title></entry></feed>").is_empty());
-        assert!(parse_arxiv_atom("not xml at all <>&amp;&#999999999;").is_empty());
-
-        let (sx_url, _, sx_h) = spawn_mock_http(
-            "200 OK",
-            "application/json",
-            json!({
-                "results": [{
-                    "url": "https://kernel.org/doc/html/latest/io_uring.html",
-                    "title": "Linux io_uring WireGuard throughput notes",
-                    "content": "Kernel io_uring batching and WireGuard performance."
-                }]
-            })
-            .to_string(),
-        )
-        .await;
-        // OpenAlex returns malformed JSON (HTTP 200)
-        let (oa_url, _, oa_h) =
-            spawn_mock_http("200 OK", "application/json", "{truncated-json".to_string()).await;
-        // arXiv returns HTTP 500 error
-        let (ax_url, _, ax_h) = spawn_mock_http(
-            "500 Internal Server Error",
-            "text/plain",
-            "upstream unavailable".to_string(),
-        )
-        .await;
-        // Crossref stalls beyond provider timeout (simulating slow/hung upstream)
-        let (cr_url, _, cr_h) = spawn_delayed_mock_http(
-            Duration::from_millis(600),
-            "200 OK",
-            "application/json",
-            r#"{"message":{"items":[]}}"#.to_string(),
-        )
-        .await;
-        // HN returns empty hits array
-        let (hn_url, _, hn_h) =
-            spawn_mock_http("200 OK", "application/json", r#"{"hits":[]}"#.to_string()).await;
-
-        let fed_cfg = FederatedConfig {
-            enabled: true,
-            openalex_base_url: oa_url,
-            openalex_mailto: None,
-            arxiv_base_url: ax_url,
-            crossref_base_url: cr_url,
-            hn_base_url: hn_url,
-            brave_base_url: "http://127.0.0.1:1".to_string(),
-            brave_api_key: None,
-            timeout: Duration::from_millis(200),
-            early_barrier_raw: EARLY_BARRIER_RAW_CANDIDATES,
-            early_barrier_providers: EARLY_BARRIER_PROVIDERS,
-            early_barrier_grace: EARLY_BARRIER_GRACE,
-        };
-        let client = build_http_client();
-        let mut global_seen = HashSet::new();
-        let queries = vec![
-            "Survey how Rust's async runtimes and io_uring optimize Tailscale/WireGuard tunnel throughput".to_string(),
-        ];
-        let started = std::time::Instant::now();
-        let (selected, stats) = concurrent_search_and_dedup_with_federated(
-            &client,
-            &sx_url,
-            None,
-            "Survey how Rust's async runtimes and io_uring optimize Tailscale/WireGuard tunnel throughput",
-            "networking-and-protocols",
-            &queries,
-            "yahoo,arxiv",
-            5,
-            &mut global_seen,
-            &fed_cfg,
-        )
-        .await;
-        assert!(
-            started.elapsed() < Duration::from_millis(550),
-            "timeout guard should prevent hanging on stalled Crossref"
-        );
-        assert_eq!(
-            selected.len(),
-            1,
-            "healthy SearXNG result must survive partial failures"
-        );
-        assert_eq!(
-            selected[0].canonical_url,
-            "https://kernel.org/doc/html/latest/io_uring.html"
-        );
-        assert_eq!(stats.selected_candidates, 1);
-
-        // All providers returning empty/error cleanly returns empty vec.
-        let (empty_sx, _, esx_h) = spawn_mock_http(
-            "200 OK",
-            "application/json",
-            r#"{"results":[]}"#.to_string(),
-        )
-        .await;
-        let mut seen2 = HashSet::new();
-        let (empty_sel, empty_stats) = concurrent_search_and_dedup_with_federated(
-            &client,
-            &empty_sx,
-            None,
-            "empty query test",
-            "systems-and-hardware",
-            &["empty query test".to_string()],
-            "yahoo",
-            5,
-            &mut seen2,
-            &fed_cfg,
-        )
-        .await;
-        assert!(empty_sel.is_empty());
-        assert_eq!(empty_stats.raw_candidates, 0);
-
-        sx_h.abort();
-        oa_h.abort();
-        ax_h.abort();
-        cr_h.abort();
-        hn_h.abort();
-        esx_h.abort();
-    }
+    mod extra;
 }

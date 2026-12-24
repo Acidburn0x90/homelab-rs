@@ -1360,6 +1360,7 @@ struct GuardedLlmStream<S> {
     started: Instant,
     private: bool,
     finished: bool,
+    saw_chunk: bool,
     had_error: bool,
     last_error: String,
     _permit: Option<OwnedSemaphorePermit>,
@@ -1387,6 +1388,9 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
+                if !chunk.is_empty() {
+                    self.saw_chunk = true;
+                }
                 let cid = self.call_id.clone();
                 self.tracker.append_sse_chunk(&cid, &chunk);
                 Poll::Ready(Some(Ok(chunk)))
@@ -1416,6 +1420,19 @@ where
                             None,
                             None,
                             &self.last_error,
+                        );
+                    } else if !self.saw_chunk {
+                        self.backend
+                            .mark_failure("empty stream", Some(502), Instant::now());
+                        self.tracker.finish_llm(
+                            &self.call_id,
+                            502,
+                            ms,
+                            None,
+                            None,
+                            None,
+                            None,
+                            "empty stream",
                         );
                     } else {
                         self.backend.mark_success(ms);
@@ -1835,7 +1852,10 @@ async fn probe_local_backend(client: &reqwest::Client, b: &Backend) -> bool {
         rb = rb.bearer_auth(&b.api_key);
     }
     let ok = match rb.send().await {
-        Ok(r) => r.status().as_u16() < 500,
+        Ok(r) => {
+            let code = r.status().as_u16();
+            code < 500 && !matches!(code, 401 | 403 | 429)
+        }
         Err(_) => false,
     };
     let mut h = lock_unpoisoned(&b.health);
@@ -2152,6 +2172,24 @@ async fn handle_chat_completions(
         let mut active_permit = permit;
 
         for attempt in 0..=b.max_retries {
+            if active_permit.is_none()
+                && let Some(sem) = &b.semaphore
+            {
+                match tokio::time::timeout(LLM_QUEUE_WAIT_TIMEOUT, sem.clone().acquire_owned())
+                    .await
+                {
+                    Ok(Ok(p)) => active_permit = Some(p),
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        errs.push(format!("{}: queue wait timed out", b.name));
+                        break;
+                    }
+                }
+                if !b.is_available(Instant::now()) {
+                    errs.push(format!("{}: unavailable while queued", b.name));
+                    break;
+                }
+            }
             let call_id = next_unique_id("c", &CALL_SEQ);
             let t0 = Instant::now();
             let mut rb = state
@@ -2188,6 +2226,7 @@ async fn handle_chat_completions(
                         );
                     }
                     if matches!(status, 408 | 429 | 502 | 503 | 504) && attempt < b.max_retries {
+                        active_permit = None;
                         tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -2220,6 +2259,7 @@ async fn handle_chat_completions(
                             started: t0,
                             private: is_private,
                             finished: false,
+                            saw_chunk: false,
                             had_error: false,
                             last_error: String::new(),
                             _permit: active_permit.take(),
@@ -2279,6 +2319,7 @@ async fn handle_chat_completions(
                                 .activity
                                 .finish_llm(&call_id, 502, ms, None, None, None, None, es);
                             if attempt < b.max_retries {
+                                active_permit = None;
                                 tokio::time::sleep(Duration::from_millis(
                                     300 * (attempt as u64 + 1),
                                 ))
@@ -2335,6 +2376,7 @@ async fn handle_chat_completions(
                 }
                 Err(_) => {
                     if attempt < b.max_retries {
+                        active_permit = None;
                         tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -2576,6 +2618,7 @@ async fn handle_searxng_proxy(
     let mut fail_msg = String::new();
 
     for attempt in 0..max_attempts {
+        req_failed = true;
         let req_pq = if is_search && attempt == 1 {
             used_fallback = true;
             lock_unpoisoned(&state.searxng_stats).fallback_uses += 1;
@@ -2631,6 +2674,14 @@ async fn handle_searxng_proxy(
                     Ok(b) => b,
                     Err(_) => {
                         fail_msg = "upstream read error".to_string();
+                        if last_status < 400 {
+                            last_status = 502;
+                            last_ctype = "application/json".to_string();
+                            last_body =
+                                Bytes::from_static(br#"{"error":"SearXNG upstream failed"}"#);
+                            last_count = 0;
+                            last_top.clear();
+                        }
                         if attempt + 1 < max_attempts {
                             req_retries += 1;
                             lock_unpoisoned(&state.searxng_stats).retries += 1;
@@ -2674,6 +2725,13 @@ async fn handle_searxng_proxy(
             }
             Err(_) => {
                 fail_msg = "upstream connect error".to_string();
+                if last_status < 400 {
+                    last_status = 502;
+                    last_ctype = "application/json".to_string();
+                    last_body = Bytes::from_static(br#"{"error":"SearXNG upstream failed"}"#);
+                    last_count = 0;
+                    last_top.clear();
+                }
                 if attempt + 1 < max_attempts {
                     req_retries += 1;
                     lock_unpoisoned(&state.searxng_stats).retries += 1;
@@ -3236,6 +3294,7 @@ mod tests {
             started: Instant::now(),
             private: false,
             finished: false,
+            saw_chunk: false,
             had_error: false,
             last_error: String::new(),
             _permit: Some(permit),
@@ -5161,74 +5220,5 @@ mod tests {
         assert!(!is_healthcheck_arg(["ldr-router-rs", "--version"]));
     }
 
-    #[tokio::test]
-    async fn test_healthcheck_200_500_refused_and_timeout() {
-        // 1. 200 OK -> Ok(())
-        let ok_app = Router::new().route(
-            "/health",
-            get(|| async { (StatusCode::OK, r#"{"status":"ok"}"#) }),
-        );
-        let l_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p_ok = l_ok.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(l_ok, ok_app).await.unwrap();
-        });
-
-        let res_ok =
-            tokio::task::spawn_blocking(move || run_healthcheck(p_ok, Duration::from_secs(2)))
-                .await
-                .unwrap();
-        assert!(
-            res_ok.is_ok(),
-            "expected 200 healthcheck Ok, got: {res_ok:?}"
-        );
-
-        // 2. 500 Internal Server Error -> Err
-        let err_app = Router::new().route(
-            "/health",
-            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "down") }),
-        );
-        let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p_err = l_err.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(l_err, err_app).await.unwrap();
-        });
-
-        let res_500 =
-            tokio::task::spawn_blocking(move || run_healthcheck(p_err, Duration::from_secs(2)))
-                .await
-                .unwrap();
-        assert!(res_500.is_err(), "expected 500 healthcheck Err");
-
-        // 3. Connection refused -> Err
-        let l_closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p_closed = l_closed.local_addr().unwrap().port();
-        drop(l_closed);
-        let res_refused =
-            tokio::task::spawn_blocking(move || run_healthcheck(p_closed, Duration::from_secs(1)))
-                .await
-                .unwrap();
-        assert!(res_refused.is_err(), "expected refused healthcheck Err");
-
-        // 4. Slow server exceeding timeout -> Err
-        let slow_app = Router::new().route(
-            "/health",
-            get(|| async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                (StatusCode::OK, "late")
-            }),
-        );
-        let l_slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p_slow = l_slow.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(l_slow, slow_app).await.unwrap();
-        });
-
-        let res_slow = tokio::task::spawn_blocking(move || {
-            run_healthcheck(p_slow, Duration::from_millis(150))
-        })
-        .await
-        .unwrap();
-        assert!(res_slow.is_err(), "expected slow healthcheck timeout Err");
-    }
+    mod remediation;
 }

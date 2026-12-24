@@ -239,7 +239,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Parses a YAML frontmatter block delimited by `---` lines.
 /// Returns `(key_value_map, body_slice)`.
 pub fn parse_frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
-    let input = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let input = text.trim_start_matches('\u{feff}');
     let after_open = if let Some(rest) = input.strip_prefix("---\r\n") {
         rest
     } else if let Some(rest) = input.strip_prefix("---\n") {
@@ -414,8 +414,8 @@ pub fn validate_l3_frontmatter(meta: &BTreeMap<String, String>) -> Result<(), Ve
 
 /// Returns `true` when frontmatter explicitly marks a note `private: true`.
 pub fn is_private_meta(meta: &BTreeMap<String, String>) -> bool {
-    meta.get("private")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    meta.iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("private") && v.trim().eq_ignore_ascii_case("true"))
 }
 
 /// Escapes a string for safe inclusion inside double-quoted YAML scalar values.
@@ -817,12 +817,28 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
                 return is_public_unicast_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let is_nat64_wk = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
+            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            let is_v4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
+            let is_v4_translated = seg[0..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0];
+            let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || is_nat64_wk
+                || is_nat64_local
+                || is_v4_compat
+                || is_v4_translated
+                || is_6to4
+                || is_teredo
+                || is_discard
+                || is_benchmark)
         }
     }
 }
@@ -2416,87 +2432,5 @@ Body
         );
     }
 
-    #[test]
-    fn test_validate_l3_frontmatter_accepts_valid_and_rejects_missing_or_invalid() {
-        let valid_inline = "---\n\
-id: \"2026-abcd1234-test\"\n\
-title: \"Test Dossier\"\n\
-layer: L3\n\
-domain: \"agentic-engineering\"\n\
-summary: \"Concise summary.\"\n\
-status: verified\n\
-private: false\n\
-updated: \"2026-12-23\"\n\
-parents: [\"[[00-ATLAS|Atlas]]\"]\n\
-cites: []\n\
-supports: []\n\
-contradicts: []\n\
-applies_to: []\n\
-confidence: 0.920\n\
----\n\
-# Body\n";
-        let (meta, _) = parse_frontmatter(valid_inline);
-        assert!(missing_atlas_frontmatter_keys(&meta).is_empty());
-        assert_eq!(validate_l3_frontmatter(&meta), Ok(()));
-
-        // Block-style YAML lists (parsed as empty string by parse_frontmatter) and needs_review status are valid.
-        let mut block_meta = meta.clone();
-        block_meta.insert("status".into(), "needs_review".into());
-        block_meta.insert("cites".into(), String::new());
-        assert_eq!(validate_l3_frontmatter(&block_meta), Ok(()));
-
-        // Missing required keys -> rejected with exact key names.
-        let mut missing_meta = meta.clone();
-        missing_meta.remove("confidence");
-        missing_meta.remove("parents");
-        let missing_keys = missing_atlas_frontmatter_keys(&missing_meta);
-        assert_eq!(missing_keys, vec!["parents", "confidence"]);
-        let errs = validate_l3_frontmatter(&missing_meta).unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.contains("parents") && e.contains("confidence")),
-            "expected missing key error, got: {errs:?}"
-        );
-
-        // Invalid field values -> all rejected.
-        let mut bad = meta.clone();
-        bad.insert("id".into(), "   ".into());
-        bad.insert("layer".into(), "L2".into());
-        bad.insert("status".into(), "bogus_status".into());
-        bad.insert("private".into(), "yes".into());
-        bad.insert("updated".into(), "2026-13-40".into());
-        bad.insert("confidence".into(), "1.5".into());
-        bad.insert("parents".into(), "not-a-list".into());
-        let bad_errs = validate_l3_frontmatter(&bad).unwrap_err();
-        assert!(bad_errs.iter().any(|e| e.contains("id")), "{bad_errs:?}");
-        assert!(bad_errs.iter().any(|e| e.contains("layer")), "{bad_errs:?}");
-        assert!(
-            bad_errs.iter().any(|e| e.contains("status")),
-            "{bad_errs:?}"
-        );
-        assert!(
-            bad_errs.iter().any(|e| e.contains("private")),
-            "{bad_errs:?}"
-        );
-        assert!(
-            bad_errs.iter().any(|e| e.contains("updated")),
-            "{bad_errs:?}"
-        );
-        assert!(
-            bad_errs.iter().any(|e| e.contains("confidence")),
-            "{bad_errs:?}"
-        );
-        assert!(
-            bad_errs.iter().any(|e| e.contains("parents")),
-            "{bad_errs:?}"
-        );
-
-        // Empty / missing frontmatter block -> rejected for all required keys.
-        let (empty_meta, _) = parse_frontmatter("plain markdown without frontmatter\n");
-        assert_eq!(
-            missing_atlas_frontmatter_keys(&empty_meta).len(),
-            REQUIRED_ATLAS_FRONTMATTER_KEYS.len()
-        );
-        assert!(validate_l3_frontmatter(&empty_meta).is_err());
-    }
+    mod remediation;
 }

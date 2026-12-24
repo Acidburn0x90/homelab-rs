@@ -135,70 +135,15 @@ fn polite_user_agent(mailto: Option<&str>) -> String {
     }
 }
 
-fn strip_arxiv_version(raw: &str) -> &str {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if let Some(pos) = trimmed.rfind(['v', 'V']) {
-        let suffix = &trimmed[pos + 1..];
-        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return &trimmed[..pos];
-        }
-    }
-    trimmed
-}
-
-fn looks_like_arxiv_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > 40 {
-        return false;
-    }
-    if let Some((left, right)) = id.split_once('.')
-        && left.len() == 4
-        && (4..=5).contains(&right.len())
-        && left.bytes().all(|b| b.is_ascii_digit())
-        && right.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    if let Some((cat, num)) = id.split_once('/')
-        && !cat.is_empty()
-        && num.len() == 7
-        && cat
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'.')
-        && num.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    false
-}
-
 pub(crate) fn extract_arxiv_id(raw_url: &str) -> Option<String> {
-    let parsed = Url::parse(raw_url.trim()).ok()?;
-    let host = parsed
-        .host_str()?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
-        return None;
-    }
-    let path = parsed.path().trim_end_matches('/');
-    let rest = path
-        .strip_prefix("/abs/")
-        .or_else(|| path.strip_prefix("/pdf/"))
-        .or_else(|| path.strip_prefix("/html/"))
-        .or_else(|| path.strip_prefix("/e-print/"))?;
-    let no_pdf = rest
-        .strip_suffix(".pdf")
-        .or_else(|| rest.strip_suffix(".PDF"))
-        .unwrap_or(rest);
-    let base = strip_arxiv_version(no_pdf).to_ascii_lowercase();
-    looks_like_arxiv_id(&base).then_some(base)
+    crate::arxiv::extract_canonical_arxiv_id_from_url(raw_url)
 }
 
 pub(crate) fn extract_arxiv_id_from_doi(doi: &str) -> Option<String> {
     let norm = normalize_doi(doi)?;
     let rest = norm.strip_prefix("10.48550/arxiv.")?;
-    let base = strip_arxiv_version(rest).to_ascii_lowercase();
-    looks_like_arxiv_id(&base).then_some(base)
+    let base = crate::arxiv::strip_arxiv_version(rest).to_ascii_lowercase();
+    crate::arxiv::looks_like_arxiv_id(&base).then_some(base)
 }
 
 pub(crate) fn normalize_doi(raw: &str) -> Option<String> {
@@ -525,6 +470,9 @@ pub(crate) fn route_federated_providers(
 }
 
 fn normalize_candidate_url(raw_url: &str, doi_opt: Option<&str>) -> Option<String> {
+    if crate::arxiv::is_ephemeral_arxiv_listing_url(raw_url) {
+        return None;
+    }
     if let Some(id) =
         extract_arxiv_id(raw_url).or_else(|| doi_opt.and_then(extract_arxiv_id_from_doi))
     {
@@ -732,6 +680,7 @@ pub(crate) fn parse_arxiv_atom(xml: &str) -> Vec<SearchCandidate> {
 }
 
 const ACADEMIC_STOPWORDS: &[&str] = &[
+    "arxiv",
     "a",
     "an",
     "the",
@@ -1020,10 +969,11 @@ fn normalize_academic_token(raw: &str) -> Option<String> {
 }
 
 fn extract_academic_tokens(query: &str) -> Vec<(u8, usize, String)> {
+    let stripped_query = crate::arxiv::strip_arxiv_designators_from_query(query);
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
-    for (idx, raw) in query
-        .split(|c: char| c.is_whitespace() || c == '/')
+    for (idx, raw) in stripped_query
+        .split(|c: char| c.is_whitespace() || c == '/' || c == ':')
         .filter(|s| !s.is_empty())
         .enumerate()
     {
@@ -1071,7 +1021,8 @@ fn select_top_tokens(tokens: &[(u8, usize, String)], max_terms: usize) -> String
 /// Deterministically distills long natural-language prompts into compact high-signal
 /// academic search queries so OpenAlex/Crossref avoid 0-hit multi-term AND cliffs.
 pub(crate) fn concise_academic_query(query: &str, max_terms: usize) -> String {
-    let trimmed = query.trim();
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() || max_terms == 0 {
         return String::new();
     }
@@ -1089,7 +1040,8 @@ pub(crate) fn concise_academic_query(query: &str, max_terms: usize) -> String {
 /// Splits long cross-domain academic prompts into up to 2 complementary keyword facets
 /// (each <= `max_terms_per_facet`) so academic APIs retrieve papers covering both sub-topics.
 pub(crate) fn distill_academic_facets(query: &str, max_terms_per_facet: usize) -> Vec<String> {
-    let trimmed = query.trim();
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() || max_terms_per_facet == 0 {
         return Vec::new();
     }
@@ -1132,7 +1084,8 @@ pub(crate) fn distill_academic_facets(query: &str, max_terms_per_facet: usize) -
 /// distilled into Boolean facet pairs `(all:t1 AND all:t2) OR (all:t3 AND all:t4)` so
 /// arXiv's parser does not bind `all:` solely to a leading filler verb like `Survey`.
 pub(crate) fn build_arxiv_search_query(query: &str) -> String {
-    let trimmed = query.trim();
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -2058,6 +2011,9 @@ pub(crate) fn dedup_and_merge_candidates(
 
     for (_, list) in batches {
         for mut cand in list {
+            if crate::arxiv::is_ephemeral_arxiv_listing_url(&cand.canonical_url) {
+                continue;
+            }
             raw_count += 1;
             let prov = cand
                 .provider

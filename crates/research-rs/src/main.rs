@@ -1,18 +1,26 @@
+mod arxiv;
+mod arxiv_excerpt;
+mod critique;
 mod federated;
 mod http_retry;
+mod repair;
+use critique::{apply_critique_gate, run_blind_critique, run_deep_symmetric_critique};
 use federated::{
     FederatedConfig, RetrievalStats, arxiv_html_url_for, dedup_and_merge_candidates,
     is_arxiv_html_url, provenance_boost, record_global_seen, route_federated_providers,
     trim_latexml_boilerplate,
 };
+use repair::{
+    EXEC_SUMMARY_MAX_TOKENS_DIRECT, EXEC_SUMMARY_MAX_TOKENS_REASONING, clean_exec_summary_output,
+    run_bounded_repair_loop,
+};
 
 use homelab_core::{
-    CitationFormat, ParsedSource, QualityVerdict, SYSTEM_PROMPT_BLIND_CRITIC,
-    SYSTEM_PROMPT_CRITIC_REPAIR, SYSTEM_PROMPT_EVIDENCE_EXTRACTOR, SYSTEM_PROMPT_NOVELTY_AUDITOR,
-    SYSTEM_PROMPT_OUTLINE_ARCHITECT, SYSTEM_PROMPT_SCOUT_PLANNER, SYSTEM_PROMPT_SYNTHESIS_ANALYST,
-    atomic_write, canonicalize_url, escape_yaml_str, evaluate_report_quality,
-    extract_sources_from_markdown, format_citations, html_to_clean_text, is_junk_host,
-    is_private_meta, is_public_unicast_ip, parse_frontmatter, source_host_tier,
+    CitationFormat, ParsedSource, QualityVerdict, SYSTEM_PROMPT_EVIDENCE_EXTRACTOR,
+    SYSTEM_PROMPT_NOVELTY_AUDITOR, SYSTEM_PROMPT_OUTLINE_ARCHITECT, SYSTEM_PROMPT_SCOUT_PLANNER,
+    SYSTEM_PROMPT_SYNTHESIS_ANALYST, atomic_write, canonicalize_url, escape_yaml_str,
+    evaluate_report_quality, extract_sources_from_markdown, format_citations, html_to_clean_text,
+    is_junk_host, is_private_meta, is_public_unicast_ip, parse_frontmatter, source_host_tier,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -829,22 +837,66 @@ async fn call_chat_completion(
     payload: &Value,
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut req = client.post(url).timeout(timeout).json(payload);
-    if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(tok);
+    call_chat_completion_with_policy(
+        client,
+        url,
+        bearer_token,
+        payload,
+        timeout,
+        http_retry::ChatRetryPolicy::current(),
+    )
+    .await
+}
+
+async fn call_chat_completion_with_policy(
+    client: &Client,
+    url: &str,
+    bearer_token: Option<&str>,
+    payload: &Value,
+    timeout: Duration,
+    policy: http_retry::ChatRetryPolicy,
+) -> Result<String, String> {
+    let mut resp_opt = None;
+    for attempt in 0..=policy.max_retries {
+        let mut req = client.post(url).timeout(timeout).json(payload);
+        if let Some(tok) = bearer_token.filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt < policy.max_retries && http_retry::is_transient_chat_send_error(&e) {
+                    let delay = policy.compute_delay(attempt, None, url);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(format!("LLM request to {url} failed: {e}"));
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            if attempt < policy.max_retries && http_retry::is_transient_chat_status(status.as_u16())
+            {
+                let ra = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok());
+                let delay = policy.compute_delay(attempt, ra, url);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "LLM {url} returned HTTP {status}: {}",
+                body.chars().take(240).collect::<String>()
+            ));
+        }
+        resp_opt = Some(resp);
+        break;
     }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("LLM request to {url} failed: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "LLM {url} returned HTTP {status}: {}",
-            body.chars().take(240).collect::<String>()
-        ));
-    }
+    let Some(mut resp) = resp_opt else {
+        return Err(format!("LLM request to {url} exhausted retry budget"));
+    };
     let is_sse = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1049,16 +1101,21 @@ async fn searxng_search(
     let mut out = Vec::new();
     for item in results {
         let raw_url = item.get("url").and_then(Value::as_str).unwrap_or("").trim();
-        if raw_url.is_empty() {
+        if raw_url.is_empty() || arxiv::is_ephemeral_arxiv_listing_url(raw_url) {
             continue;
         }
-        let (canonical_url, host_lower, path_lower) = canonicalize_url(raw_url);
-        if !(canonical_url.starts_with("http://") || canonical_url.starts_with("https://")) {
-            continue;
-        }
-        if is_junk_host(&host_lower, &path_lower) || path_lower.ends_with(".pdf") {
-            continue;
-        }
+        let canonical_url = if let Some(id) = arxiv::extract_canonical_arxiv_id_from_url(raw_url) {
+            format!("https://arxiv.org/abs/{id}")
+        } else {
+            let (canon, host_lower, path_lower) = canonicalize_url(raw_url);
+            if !(canon.starts_with("http://") || canon.starts_with("https://")) {
+                continue;
+            }
+            if is_junk_host(&host_lower, &path_lower) || path_lower.ends_with(".pdf") {
+                continue;
+            }
+            canon
+        };
         let title = item
             .get("title")
             .and_then(Value::as_str)
@@ -1457,9 +1514,35 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         cand: SearchCandidate,
     }
 
-    let has_topic_entities = !topic_entity_tokens(topic).is_empty();
-    let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(candidates.len());
+    let pinned_arxiv_ids = arxiv::extract_explicit_arxiv_ids_from_text(topic);
+    let mut pinned_slots: Vec<(usize, SearchCandidate)> = Vec::new();
+    let mut remaining_candidates: Vec<(usize, SearchCandidate)> =
+        Vec::with_capacity(candidates.len());
     for (rank, cand) in candidates {
+        if !pinned_arxiv_ids.is_empty()
+            && let Some(id) = arxiv::extract_canonical_arxiv_id_from_url(&cand.canonical_url)
+            && let Some(order_idx) = pinned_arxiv_ids.iter().position(|p| p == &id)
+            && !pinned_slots.iter().any(|(idx, _)| *idx == order_idx)
+        {
+            pinned_slots.push((order_idx, cand));
+            continue;
+        }
+        remaining_candidates.push((rank, cand));
+    }
+    pinned_slots.sort_by_key(|(idx, _)| *idx);
+    let mut pinned_out: Vec<SearchCandidate> = pinned_slots.into_iter().map(|(_, c)| c).collect();
+    if max_sources > 0 && pinned_out.len() >= max_sources {
+        pinned_out.truncate(max_sources);
+        return pinned_out;
+    }
+    let rem_budget = max_sources.saturating_sub(pinned_out.len());
+    if rem_budget == 0 {
+        return pinned_out;
+    }
+
+    let has_topic_entities = !topic_entity_tokens(topic).is_empty();
+    let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(remaining_candidates.len());
+    for (rank, cand) in remaining_candidates {
         let (entity_hits, total_score) =
             topic_relevance_detail(topic, &cand.title, &cand.canonical_url, &cand.snippet);
         let host = Url::parse(&cand.canonical_url)
@@ -1524,7 +1607,7 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         // distinct primary sources before relaxing.
         let (mut selected, leftover) = select_with_soft_host_cap(
             primary,
-            max_sources,
+            rem_budget,
             MAX_SOURCES_PER_HOST,
             prior_host_counts,
             max_total_per_host,
@@ -1537,7 +1620,7 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         overflow_academic.extend(academic_fallback);
 
         // Reserve 1-2 peer-reviewed OpenAlex/arXiv slots (total_score >= 3) on brand-anchored prompts.
-        let academic_quota = (max_sources / 2).min(2);
+        let academic_quota = (rem_budget / 2).min(2);
         let existing_academic = selected.iter().filter(|s| s.academic_eligible).count();
         let needed = academic_quota.saturating_sub(existing_academic);
         if needed > 0 && !overflow_academic.is_empty() {
@@ -1549,7 +1632,7 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
                 max_total_per_host,
                 |s| &s.host_key,
             );
-            let evict = (selected.len() + extras.len()).saturating_sub(max_sources);
+            let evict = (selected.len() + extras.len()).saturating_sub(rem_budget);
             for _ in 0..evict {
                 if let Some(pos) = selected.iter().rposition(|s| !s.academic_eligible) {
                     selected.remove(pos);
@@ -1557,7 +1640,8 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
             }
             selected.extend(extras);
         }
-        return selected.into_iter().map(|s| s.cand).collect();
+        pinned_out.extend(selected.into_iter().map(|s| s.cand));
+        return pinned_out;
     }
 
     if scored.iter().any(|s| s.total_score >= 1) {
@@ -1566,13 +1650,14 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
     scored.sort_by(cmp_scored);
     let (selected, _) = select_with_soft_host_cap(
         scored,
-        max_sources,
+        rem_budget,
         MAX_SOURCES_PER_HOST,
         prior_host_counts,
         max_total_per_host,
         |s| &s.host_key,
     );
-    selected.into_iter().map(|s| s.cand).collect()
+    pinned_out.extend(selected.into_iter().map(|s| s.cand));
+    pinned_out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1653,8 +1738,21 @@ async fn concurrent_search_and_dedup_inner(
     fed_cfg: &FederatedConfig,
 ) -> (Vec<SearchCandidate>, RetrievalStats) {
     let started = Instant::now();
+    let explicit_arxiv_ids: Vec<String> = arxiv::extract_explicit_arxiv_ids_from_text(topic)
+        .into_iter()
+        .filter(|id| {
+            !global_seen.contains(&format!("arxiv:{id}"))
+                && !global_seen.contains(&format!("https://arxiv.org/abs/{id}"))
+        })
+        .collect();
+    let seeded_arxiv = if fed_cfg.enabled && !explicit_arxiv_ids.is_empty() {
+        arxiv::fetch_seeded_arxiv_candidates(client, fed_cfg, &explicit_arxiv_ids).await
+    } else {
+        Vec::new()
+    };
+
     let mut join_set = JoinSet::new();
-    let mut next_batch_idx = 0usize;
+    let mut next_batch_idx = 1usize;
     for q in queries {
         let idx = next_batch_idx;
         next_batch_idx += 1;
@@ -1783,6 +1881,9 @@ async fn concurrent_search_and_dedup_inner(
     }
 
     let mut batches: Vec<(usize, Vec<SearchCandidate>)> = Vec::new();
+    if !seeded_arxiv.is_empty() {
+        batches.push((0, seeded_arxiv));
+    }
     let mut collected_raw = 0usize;
     let mut contributing_providers: HashSet<String> = HashSet::new();
     let mut barrier_deadline: Option<tokio::time::Instant> = None;
@@ -1910,9 +2011,11 @@ async fn read_body_capped(resp: &mut reqwest::Response, max_bytes: usize) -> Opt
     Some(buf)
 }
 
-async fn fetch_page_bytes_url_with_addr_policy(
+async fn fetch_url_bytes_with_addr_policy(
     raw_url: &str,
     addr_allowed: &impl Fn(SocketAddr) -> bool,
+    expect_pdf: bool,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let mut current_url = Url::parse(raw_url).ok()?;
     let mut resp = None;
@@ -1951,6 +2054,14 @@ async fn fetch_page_bytes_url_with_addr_policy(
         break;
     }
     let mut resp = resp?;
+    if expect_pdf {
+        if let Some(len) = resp.content_length()
+            && len > max_bytes as u64
+        {
+            return None;
+        }
+        return read_body_capped(&mut resp, max_bytes).await;
+    }
     if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE)
         && let Ok(ct_str) = ct.to_str()
     {
@@ -1964,7 +2075,14 @@ async fn fetch_page_bytes_url_with_addr_policy(
             return None;
         }
     }
-    read_body_capped(&mut resp, MAX_FETCH_BYTES).await
+    read_body_capped(&mut resp, max_bytes).await
+}
+
+async fn fetch_page_bytes_url_with_addr_policy(
+    raw_url: &str,
+    addr_allowed: &impl Fn(SocketAddr) -> bool,
+) -> Option<Vec<u8>> {
+    fetch_url_bytes_with_addr_policy(raw_url, addr_allowed, false, MAX_FETCH_BYTES).await
 }
 
 #[cfg(test)]
@@ -1980,28 +2098,48 @@ pub(crate) async fn fetch_page_excerpt_with_policy(
     preferred_url: Option<&str>,
     addr_allowed: impl Fn(SocketAddr) -> bool,
 ) -> String {
-    let mut urls: Vec<&str> = Vec::with_capacity(2);
-    if let Some(pref) = preferred_url {
-        urls.push(pref);
+    if let Some(pref) = preferred_url
+        && let Some(bytes) = fetch_page_bytes_url_with_addr_policy(pref, &addr_allowed).await
+    {
+        let body = String::from_utf8_lossy(&bytes);
+        let slice = trim_latexml_boilerplate(&body);
+        let full_clean = html_to_clean_text(slice, 120_000);
+        let clean = if full_clean.is_empty() && slice.len() != body.len() {
+            arxiv::section_aware_arxiv_excerpt(&html_to_clean_text(&body, 120_000), MAX_PAGE_CHARS)
+        } else {
+            arxiv::section_aware_arxiv_excerpt(&full_clean, MAX_PAGE_CHARS)
+        };
+        if !clean.is_empty() {
+            return clean;
+        }
     }
-    urls.push(&cand.canonical_url);
 
-    for url in urls {
-        if let Some(bytes) = fetch_page_bytes_url_with_addr_policy(url, &addr_allowed).await {
-            let body = String::from_utf8_lossy(&bytes);
-            let is_arxiv_html = preferred_url.is_some_and(|p| p == url) || is_arxiv_html_url(url);
-            let slice = if is_arxiv_html {
-                trim_latexml_boilerplate(&body)
-            } else {
-                &body
-            };
-            let mut clean = html_to_clean_text(slice, MAX_PAGE_CHARS);
-            if clean.is_empty() && slice.len() != body.len() {
-                clean = html_to_clean_text(&body, MAX_PAGE_CHARS);
-            }
-            if !clean.is_empty() {
-                return clean;
-            }
+    if let Some(pdf_url) = arxiv::arxiv_pdf_url_for(&cand.canonical_url, preferred_url)
+        && let Some(pdf_bytes) = fetch_url_bytes_with_addr_policy(
+            &pdf_url,
+            &addr_allowed,
+            true,
+            arxiv::MAX_PDF_FETCH_BYTES,
+        )
+        .await
+        && let Some(pdf_excerpt) = arxiv::extract_pdf_text_bounded(&pdf_bytes, MAX_PAGE_CHARS).await
+    {
+        return pdf_excerpt;
+    }
+
+    if let Some(bytes) =
+        fetch_page_bytes_url_with_addr_policy(&cand.canonical_url, &addr_allowed).await
+    {
+        let body = String::from_utf8_lossy(&bytes);
+        let is_ax_html = is_arxiv_html_url(&cand.canonical_url);
+        let clean = if is_ax_html {
+            let slice = trim_latexml_boilerplate(&body);
+            arxiv::section_aware_arxiv_excerpt(&html_to_clean_text(slice, 120_000), MAX_PAGE_CHARS)
+        } else {
+            html_to_clean_text(&body, MAX_PAGE_CHARS)
+        };
+        if !clean.is_empty() {
+            return clean;
         }
     }
     cand.snippet.clone()
@@ -3030,6 +3168,7 @@ fn render_critique_markdown(report: &CritiqueReport) -> String {
     out
 }
 
+#[cfg(test)]
 fn build_budgeted_source_excerpts(sources: &[Source], total_budget: usize) -> String {
     let per_source_budget = if sources.is_empty() {
         1000
@@ -3050,37 +3189,6 @@ fn build_budgeted_source_excerpts(sources: &[Source], total_budget: usize) -> St
     wrap_untrusted_sources(&out)
 }
 
-fn apply_critique_gate(quality: &mut QualityVerdict, critique: Option<&CritiqueReport>) {
-    let Some(c) = critique else {
-        return;
-    };
-    if c.summary.starts_with("Critique skipped:") {
-        return;
-    }
-    if c.summary.starts_with("Unparseable critique response") {
-        quality.confidence = (quality.confidence - 0.15).clamp(0.10, 1.0);
-        if quality.status == "verified" {
-            quality.status = "needs_review".to_string();
-            quality.passed = false;
-        }
-        return;
-    }
-    let genuine_issues = c
-        .issues
-        .iter()
-        .filter(|iss| !is_non_defect_critique_line(iss))
-        .count();
-    if c.passed || genuine_issues == 0 {
-        return;
-    }
-    let penalty = 0.08 * genuine_issues as f64;
-    quality.confidence = (quality.confidence - penalty).clamp(0.10, 1.0);
-    if genuine_issues >= 3 && quality.status == "verified" {
-        quality.status = "needs_review".to_string();
-        quality.passed = false;
-    }
-}
-
 fn extract_bracket_citations(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -3099,73 +3207,6 @@ fn extract_bracket_citations(text: &str) -> Vec<String> {
             }
         }
         i += 1;
-    }
-    out
-}
-
-fn select_chapters_for_repair(
-    chapters: &[(String, String)],
-    issues: &[String],
-    max_chapters: usize,
-) -> Vec<usize> {
-    if chapters.is_empty() || issues.is_empty() || max_chapters == 0 {
-        return Vec::new();
-    }
-    let mut flagged = vec![false; chapters.len()];
-    let mut has_untargeted_defect = false;
-    for issue in issues {
-        let issue_low = issue.to_ascii_lowercase();
-        let cites = extract_bracket_citations(issue);
-        let nums: Vec<String> = issue_low
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != ',')
-            .filter(|t| t.bytes().any(|b| b.is_ascii_digit()))
-            .map(str::to_string)
-            .collect();
-
-        let mut matched_any = false;
-        for (idx, (title, body)) in chapters.iter().enumerate() {
-            let body_low = body.to_ascii_lowercase();
-            let title_low = title.to_ascii_lowercase();
-            let num_label_ch = format!("chapter {}", idx + 1);
-            let num_label_sec = format!("section {}", idx + 1);
-
-            let cite_hit = cites.iter().any(|c| body.contains(c));
-            let num_hit = nums.iter().any(|n| body_low.contains(n));
-            let title_hit = issue_low.contains(&num_label_ch)
-                || issue_low.contains(&num_label_sec)
-                || title_low
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|w| w.len() >= 4)
-                    .any(|w| issue_low.contains(w));
-
-            if cite_hit || num_hit || title_hit {
-                flagged[idx] = true;
-                matched_any = true;
-            }
-        }
-        // Fallback: if an issue cannot be pinned to a specific chapter (and is not
-        // explicitly scoped only to Executive Summary), fill remaining budget with
-        // unflagged chapters after prioritizing specifically flagged ones.
-        if !matched_any && !issue_low.contains("executive summary") {
-            has_untargeted_defect = true;
-        }
-    }
-
-    let mut out: Vec<usize> = flagged
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &hit)| hit.then_some(i))
-        .take(max_chapters)
-        .collect();
-    if has_untargeted_defect && out.len() < max_chapters {
-        for (i, &hit) in flagged.iter().enumerate() {
-            if !hit {
-                out.push(i);
-                if out.len() >= max_chapters {
-                    break;
-                }
-            }
-        }
     }
     out
 }
@@ -3213,37 +3254,6 @@ fn cleanup_superseded_draft(vault: &Path, file_name: &str, slug: &str) {
     let bare = drafts_dir.join(format!("{slug}.md"));
     if bare != exact && bare.is_file() {
         let _ = fs::remove_file(&bare);
-    }
-}
-
-async fn run_blind_critique(
-    client: &Client,
-    cfg: &Config,
-    topic: &str,
-    synthesis_body: &str,
-    sources: &[Source],
-) -> CritiqueReport {
-    if sources.is_empty() {
-        return CritiqueReport {
-            passed: false,
-            issues: Vec::new(),
-            summary: "Critique skipped: zero sources retrieved".to_string(),
-        };
-    }
-    let short_topic = short_topic_label(topic);
-    let draft_trunc = truncate_chars(synthesis_body.trim(), 9500);
-    let sources_trunc = build_budgeted_source_excerpts(sources, 14000);
-
-    let prompt = format!(
-        "[Critique] {short_topic}\nTopic: {topic}\nDraft Synthesis:\n{draft_trunc}\n\nRaw Numbered Source Excerpts:\n{sources_trunc}\n\nFlag ONLY positive unsupported or contradicted assertions—never penalize explicit caveats or retracted statements (e.g., 'figure X is unsupported' or 'no verified source supports...'). Return JSON with AT MOST 5 concise distinct issues."
-    );
-    match call_fast_llm(client, cfg, SYSTEM_PROMPT_BLIND_CRITIC, &prompt, 450).await {
-        Ok(raw) => parse_critique_response_with_draft(&raw, Some(synthesis_body)),
-        Err(err) => CritiqueReport {
-            passed: true,
-            issues: Vec::new(),
-            summary: format!("Critique skipped: {err}"),
-        },
     }
 }
 
@@ -3594,7 +3604,7 @@ async fn run_brief(
     } else {
         let context = format_sources_context(&sources);
         let synth_prompt = format!(
-            "Question: {question}\n\nSources:\n{context}\nWrite a concise, technically accurate cited research brief (220-400 words). Cite facts inline using bracketed numbers like [1], [2]. Do not invent facts or add a Sources section."
+            "Question: {question}\n\nSources:\n{context}\nWrite a concise, technically accurate cited research brief (220-400 words). Cite facts inline using bracketed numbers like [1], [2]. Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]. Do not invent facts or add a Sources section."
         );
         match call_fast_llm(
             client,
@@ -4292,12 +4302,11 @@ fn heading_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
-pub fn strip_leading_duplicate_heading(body: &str, section_title: &str) -> String {
-    let target = normalize_heading_key(section_title);
-    if target.is_empty() {
-        return body.to_string();
-    }
-
+fn strip_single_leading_duplicate_heading<'a>(
+    body: &'a str,
+    target: &str,
+    section_title: &str,
+) -> &'a str {
     let mut rest = body;
     loop {
         let line_end = rest.find('\n');
@@ -4312,23 +4321,23 @@ pub fn strip_leading_duplicate_heading(body: &str, section_title: &str) -> Strin
                     rest = &rest[idx + 1..];
                     continue;
                 }
-                None => return body.to_string(),
+                None => return body,
             }
         }
 
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if !(1..=3).contains(&hashes) {
-            return body.to_string();
+            return body;
         }
         let after_hashes = &trimmed[hashes..];
         if !after_hashes.starts_with(char::is_whitespace) {
-            return body.to_string();
+            return body;
         }
         let heading_text = after_hashes.trim();
         if normalize_heading_key(heading_text) != target
             && heading_jaccard(heading_text, section_title) < 0.55
         {
-            return body.to_string();
+            return body;
         }
 
         let mut after_heading = match line_end {
@@ -4343,10 +4352,25 @@ pub fn strip_leading_duplicate_heading(body: &str, section_title: &str) -> Strin
             }
         }
         return if after_heading.trim().is_empty() {
-            String::new()
+            ""
         } else {
-            after_heading.to_string()
+            after_heading
         };
+    }
+}
+
+pub fn strip_leading_duplicate_heading(body: &str, section_title: &str) -> String {
+    let target = normalize_heading_key(section_title);
+    if target.is_empty() {
+        return body.to_string();
+    }
+    let mut current = body;
+    loop {
+        let next = strip_single_leading_duplicate_heading(current, &target, section_title);
+        if next.len() == current.len() {
+            return current.to_string();
+        }
+        current = next;
     }
 }
 
@@ -4513,6 +4537,7 @@ async fn run_deep(
 
     // 3. Synthesize each chapter on primary LLM (RTX 4060 Ti) as soon as its evidence arrives.
     let mut all_sources: Vec<Source> = Vec::new();
+    let mut chapter_sources: Vec<Vec<Source>> = Vec::with_capacity(total_sections);
     let mut chapters_md = Vec::with_capacity(total_sections);
     while let Some((sec_i, section_title, sec_sources, evidence)) = rx.recv().await {
         let sec_num = sec_i + 1;
@@ -4540,7 +4565,7 @@ async fn run_deep(
                 .join(", ")
         };
         let chap_prompt = format!(
-            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact bracketed numbers above."
+            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact bracketed numbers above. Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]; keep external literature findings cleanly separated from local-stack application."
         );
         let first_try = call_primary_llm(
             client,
@@ -4572,6 +4597,7 @@ async fn run_deep(
             }
         };
         let chapter_body = strip_leading_duplicate_heading(&raw_chapter_body, &section_title);
+        chapter_sources.push(sec_sources);
         chapters_md.push((section_title, chapter_body));
     }
 
@@ -4619,7 +4645,7 @@ async fn run_deep(
 
     let short_topic = short_topic_label(topic);
     let exec_prompt = format!(
-        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n]. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms). Follow the prose summary with a concise `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
+        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n] without repeating the `## Executive Summary` heading. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms), and never attach external [n] citations to local prompt identifiers (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally in source [n]. Follow the prose summary with a complete, untruncated `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
     );
     let exec_first = call_primary_llm(
         client,
@@ -4627,10 +4653,10 @@ async fn run_deep(
         SYSTEM_PROMPT_SYNTHESIS_ANALYST,
         &exec_prompt,
         256,
-        700,
+        EXEC_SUMMARY_MAX_TOKENS_REASONING,
     )
     .await;
-    let mut exec_summary = match exec_first {
+    let raw_exec_summary = match exec_first {
         Ok(txt) if !txt.is_empty() => txt,
         _ => match call_primary_llm(
             client,
@@ -4638,7 +4664,7 @@ async fn run_deep(
             SYSTEM_PROMPT_SYNTHESIS_ANALYST,
             &exec_prompt,
             0,
-            700,
+            EXEC_SUMMARY_MAX_TOKENS_DIRECT,
         )
         .await
         {
@@ -4647,6 +4673,7 @@ async fn run_deep(
             Err(err) => format!("Final synthesis failed: {err}"),
         },
     };
+    let mut exec_summary = clean_exec_summary_output(&raw_exec_summary, topic);
 
     let mut core_sections =
         format!("# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}");
@@ -4664,7 +4691,20 @@ async fn run_deep(
     let file_name = format!("{year}-{hex8}-{slug}.md");
     let note_id = format!("research-{year}-{hex8}-{slug}");
 
-    let mut critique = if enable_critique {
+    let has_failed_synthesis = quality.status == "failed"
+        || quality.failed_sections > 0
+        || exec_summary
+            .trim_start()
+            .starts_with("Final synthesis failed:")
+        || chapters_md
+            .iter()
+            .any(|(_, b)| b.trim_start().starts_with("Final synthesis failed:"));
+    if has_failed_synthesis {
+        quality.status = "failed".to_string();
+        quality.passed = false;
+    }
+
+    let critique = if enable_critique && !has_failed_synthesis {
         write_deep_progress(
             &cfg.status_path,
             true,
@@ -4677,171 +4717,62 @@ async fn run_deep(
             unique_urls,
             started_at,
         );
-        Some(run_blind_critique(client, cfg, topic, &core_sections, &all_sources).await)
+        let bundle = run_deep_symmetric_critique(
+            client,
+            cfg,
+            topic,
+            &exec_summary,
+            &chapters_md,
+            &chapter_sources,
+            &all_sources,
+        )
+        .await;
+        if !bundle.combined.passed
+            && !bundle.combined.issues.is_empty()
+            && !critique::is_critic_error_or_skip(&bundle.combined)
+        {
+            write_deep_progress(
+                &cfg.status_path,
+                true,
+                &job_id,
+                topic,
+                "critic_repair",
+                total_sections,
+                total_sections,
+                "Critic-Guided Repair",
+                unique_urls,
+                started_at,
+            );
+            let (final_report, any_repaired) = run_bounded_repair_loop(
+                client,
+                cfg,
+                topic,
+                &mut exec_summary,
+                &mut chapters_md,
+                &chapter_sources,
+                &all_sources,
+                bundle,
+            )
+            .await;
+            if any_repaired {
+                let joined_chapters = chapters_md
+                    .iter()
+                    .map(|(t, b)| format!("## {t}\n\n{b}"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                core_sections = format!(
+                    "# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}"
+                );
+                core_body = format!("{core_sections}\n\n{sources_md}");
+                quality = evaluate_report_quality(&core_body, unique_urls);
+            }
+            Some(final_report)
+        } else {
+            Some(bundle.combined)
+        }
     } else {
         None
     };
-
-    if let Some(ref c) = critique
-        && !c.passed
-        && !c.issues.is_empty()
-        && !c.summary.starts_with("Critique skipped:")
-    {
-        write_deep_progress(
-            &cfg.status_path,
-            true,
-            &job_id,
-            topic,
-            "critic_repair",
-            total_sections,
-            total_sections,
-            "Critic-Guided Repair",
-            unique_urls,
-            started_at,
-        );
-        let issues_md = c
-            .issues
-            .iter()
-            .enumerate()
-            .map(|(i, iss)| format!("{}. {iss}", i + 1))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let excerpts = build_budgeted_source_excerpts(&all_sources, 14000);
-        let mut any_repaired = false;
-
-        // 1. Repair flagged chapters strictly against raw numbered source excerpts (bounded cap & concurrency).
-        let target_chapters =
-            select_chapters_for_repair(&chapters_md, &c.issues, cfg.max_repair_chapters);
-        let total_chaps = chapters_md.len();
-        let repair_jobs: Vec<(usize, String, String)> = target_chapters
-            .into_iter()
-            .filter_map(|idx| {
-                let (section_title, current_body) = &chapters_md[idx];
-                if current_body
-                    .to_ascii_lowercase()
-                    .contains("final synthesis failed")
-                {
-                    None
-                } else {
-                    let repair_chap_prompt = format!(
-                        "[Repair Chapter {}/{}] {section_title}\nTopic: {topic}\n\nCurrent Chapter (## {section_title}):\n{current_body}\n\nFlagged Critique Issues:\n{issues_md}\n\nRaw Numbered Source Excerpts:\n{excerpts}\n\nRevise ONLY the flagged claims in this chapter strictly against these source excerpts. Preserve valid inline [n] citations and Markdown formatting without repeating the `## {section_title}` heading.",
-                        idx + 1,
-                        total_chaps
-                    );
-                    Some((idx, section_title.clone(), repair_chap_prompt))
-                }
-            })
-            .collect();
-        let concurrency = cfg
-            .repair_concurrency
-            .clamp(1, MAX_REPAIR_CONCURRENCY)
-            .min(repair_jobs.len().max(1));
-        let mut repaired_results: Vec<(usize, String)> = Vec::new();
-        if concurrency <= 1 {
-            for (idx, section_title, repair_chap_prompt) in repair_jobs {
-                if let Some(cleaned) =
-                    repair_single_chapter(client, cfg, &section_title, &repair_chap_prompt).await
-                {
-                    repaired_results.push((idx, cleaned));
-                }
-            }
-        } else {
-            let mut pending = repair_jobs.into_iter();
-            let mut join_set = JoinSet::new();
-            for _ in 0..concurrency {
-                if let Some((idx, section_title, repair_chap_prompt)) = pending.next() {
-                    let c = client.clone();
-                    let cfg_cloned = cfg.clone();
-                    join_set.spawn(async move {
-                        let cleaned = repair_single_chapter(
-                            &c,
-                            &cfg_cloned,
-                            &section_title,
-                            &repair_chap_prompt,
-                        )
-                        .await;
-                        (idx, cleaned)
-                    });
-                }
-            }
-            while let Some(res) = join_set.join_next().await {
-                if let Ok((idx, Some(cleaned))) = res {
-                    repaired_results.push((idx, cleaned));
-                }
-                if let Some((idx, section_title, repair_chap_prompt)) = pending.next() {
-                    let c = client.clone();
-                    let cfg_cloned = cfg.clone();
-                    join_set.spawn(async move {
-                        let cleaned = repair_single_chapter(
-                            &c,
-                            &cfg_cloned,
-                            &section_title,
-                            &repair_chap_prompt,
-                        )
-                        .await;
-                        (idx, cleaned)
-                    });
-                }
-            }
-        }
-        repaired_results.sort_by_key(|(idx, _)| *idx);
-        for (idx, cleaned) in repaired_results {
-            chapters_md[idx].1 = cleaned;
-            any_repaired = true;
-        }
-
-        // 2. Repair Executive Summary strictly against raw numbered source excerpts.
-        let repair_prompt = format!(
-            "[Repair Summary] {short_topic}\nTopic: {topic}\n\nCurrent Executive Summary:\n{exec_summary}\n\nFlagged Critique Issues:\n{issues_md}\n\nRaw Numbered Source Excerpts:\n{excerpts}\n\nRevise ONLY the flagged claims in the Executive Summary strictly against these source excerpts. Preserve valid inline [n] citations and Markdown formatting."
-        );
-        let exec_repaired_raw = match call_primary_llm(
-            client,
-            cfg,
-            SYSTEM_PROMPT_CRITIC_REPAIR,
-            &repair_prompt,
-            256,
-            900,
-        )
-        .await
-        {
-            Ok(txt) if !txt.trim().is_empty() => Some(txt),
-            _ => call_primary_llm(
-                client,
-                cfg,
-                SYSTEM_PROMPT_CRITIC_REPAIR,
-                &repair_prompt,
-                0,
-                900,
-            )
-            .await
-            .ok(),
-        };
-        if let Some(raw) = exec_repaired_raw {
-            let repaired = strip_leading_duplicate_heading(raw.trim(), "Executive Summary");
-            if !repaired.is_empty()
-                && !repaired
-                    .to_ascii_lowercase()
-                    .contains("final synthesis failed")
-            {
-                exec_summary = repaired;
-                any_repaired = true;
-            }
-        }
-
-        if any_repaired {
-            let joined_chapters = chapters_md
-                .iter()
-                .map(|(t, b)| format!("## {t}\n\n{b}"))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            core_sections =
-                format!("# {topic}\n\n## Executive Summary\n\n{exec_summary}\n\n{joined_chapters}");
-            core_body = format!("{core_sections}\n\n{sources_md}");
-            quality = evaluate_report_quality(&core_body, unique_urls);
-            critique =
-                Some(run_blind_critique(client, cfg, topic, &core_sections, &all_sources).await);
-        }
-    }
 
     apply_critique_gate(&mut quality, critique.as_ref());
 
@@ -5023,47 +4954,6 @@ async fn run_deep(
         critique,
         novelty,
     })
-}
-
-async fn repair_single_chapter(
-    client: &Client,
-    cfg: &Config,
-    section_title: &str,
-    repair_chap_prompt: &str,
-) -> Option<String> {
-    let repaired_raw = match call_primary_llm(
-        client,
-        cfg,
-        SYSTEM_PROMPT_CRITIC_REPAIR,
-        repair_chap_prompt,
-        256,
-        2048,
-    )
-    .await
-    {
-        Ok(txt) if !txt.trim().is_empty() => Some(txt),
-        _ => call_primary_llm(
-            client,
-            cfg,
-            SYSTEM_PROMPT_CRITIC_REPAIR,
-            repair_chap_prompt,
-            0,
-            2048,
-        )
-        .await
-        .ok(),
-    };
-    let raw = repaired_raw?;
-    let cleaned = strip_leading_duplicate_heading(raw.trim(), section_title);
-    if !cleaned.is_empty()
-        && !cleaned
-            .to_ascii_lowercase()
-            .contains("final synthesis failed")
-    {
-        Some(cleaned)
-    } else {
-        None
-    }
 }
 
 fn print_help() {
@@ -5637,7 +5527,10 @@ async fn cmd_deep(cfg: &Config, args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use homelab_core::parse_frontmatter;
+    use crate::repair::select_chapters_for_repair;
+    use homelab_core::{
+        SYSTEM_PROMPT_BLIND_CRITIC, SYSTEM_PROMPT_CRITIC_REPAIR, parse_frontmatter,
+    };
     use std::fs;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6071,7 +5964,7 @@ mod tests {
         );
         assert_eq!(
             p_reqs[3].get("max_tokens").and_then(Value::as_u64),
-            Some(700)
+            Some(1500)
         );
         assert_eq!(
             p_reqs[3]
@@ -7909,7 +7802,7 @@ Summary text [1].
             reasons: Vec::new(),
         };
 
-        // 2 issues: confidence penalty only, remains verified.
+        // 2 genuine issues: confidence penalty + fail-closed downgrade to needs_review.
         let mut q2 = base_quality.clone();
         let c2 = CritiqueReport {
             passed: false,
@@ -7918,8 +7811,8 @@ Summary text [1].
         };
         apply_critique_gate(&mut q2, Some(&c2));
         assert!((q2.confidence - 0.74).abs() < 1e-9);
-        assert_eq!(q2.status, "verified");
-        assert!(q2.passed);
+        assert_eq!(q2.status, "needs_review");
+        assert!(!q2.passed);
 
         // 3 issues: confidence penalty + downgraded to needs_review.
         let mut q3 = base_quality.clone();
@@ -7933,16 +7826,17 @@ Summary text [1].
         assert_eq!(q3.status, "needs_review");
         assert!(!q3.passed);
 
-        // Skipped critique applies no penalty.
+        // Skipped critique must fail closed (never pass as verified).
         let mut q_skip = base_quality;
         let c_skip = CritiqueReport {
             passed: false,
-            issues: vec!["ignored".into(), "ignored2".into(), "ignored3".into()],
+            issues: vec![],
             summary: "Critique skipped: offline".into(),
         };
         apply_critique_gate(&mut q_skip, Some(&c_skip));
-        assert!((q_skip.confidence - 0.90).abs() < 1e-9);
-        assert_eq!(q_skip.status, "verified");
+        assert!((q_skip.confidence - 0.75).abs() < 1e-9);
+        assert_eq!(q_skip.status, "needs_review");
+        assert!(!q_skip.passed);
     }
 
     #[test]
@@ -8650,7 +8544,7 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
             reasons: Vec::new(),
         };
         let fp_report = CritiqueReport {
-            passed: false,
+            passed: true,
             issues: vec![
                 "Claim [1] is consistent with source [1].".into(),
                 "Benchmark figure matches source [2].".into(),
@@ -8901,16 +8795,17 @@ RESEARCH_ROUTER_URL=http://198.51.100.10:11439/v1/chat/completions
         assert!(note_text.contains("## Benchmarks"));
         assert!(note_text.contains("[2]"));
 
-        // Verify blind critic ran twice and the second pass saw zero 999 ms claims.
+        // Verify symmetric blind critic ran twice (2 chapters + 1 exec summary = 3 calls per pass)
+        // and the post-repair re-critique pass saw zero 999 ms claims.
         let c_calls = critic_prompts.lock().unwrap();
         assert_eq!(
             c_calls.len(),
-            2,
-            "expected initial critique + post-repair re-critique"
+            6,
+            "expected initial per-chapter+summary critique (3) + post-repair re-critique (3)"
         );
-        assert!(c_calls[0].contains("999 ms"));
+        assert!(c_calls[..3].iter().any(|p| p.contains("999 ms")));
         assert!(
-            !c_calls[1].contains("999 ms"),
+            c_calls[3..].iter().all(|p| !p.contains("999 ms")),
             "re-critique still saw un-repaired chapter claim"
         );
 

@@ -33,6 +33,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use url::form_urlencoded;
 
+mod backend;
+use backend::{Backend, BackendHealth, SINGLE_PINNED_PROBE_MAX_COOLDOWN_S};
+
 const DEFAULT_SEARXNG_CATEGORIES: &str = "general,it";
 const SEARXNG_FALLBACK_ENGINES: &str = "yahoo,wikipedia,hackernews,arch linux wiki,arxiv";
 const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
@@ -847,160 +850,6 @@ fn extract_top_results(ctype: &str, body: &[u8]) -> (usize, bool, Vec<Value>) {
     let text = String::from_utf8_lossy(body);
     let empty = !text.contains("class=\"result") && !text.contains("class='result");
     (if empty { 0 } else { 1 }, empty, Vec::new())
-}
-
-#[derive(Debug, Clone)]
-struct BackendHealth {
-    cooldown_until: Option<Instant>,
-    consecutive_failures: u32,
-    last_status: Option<u16>,
-    ewma_ms: f64,
-    last_error: String,
-    calls: u64,
-    tokens: u64,
-    chunks: u64,
-    last_probe_ok: Option<Instant>,
-}
-
-impl Default for BackendHealth {
-    fn default() -> Self {
-        Self {
-            cooldown_until: None,
-            consecutive_failures: 0,
-            last_status: None,
-            ewma_ms: 0.0,
-            last_error: String::new(),
-            calls: 0,
-            tokens: 0,
-            chunks: 0,
-            last_probe_ok: None,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Backend {
-    name: String,
-    base_url: String,
-    model: String,
-    api_key: String,
-    timeout_s: u64,
-    cooldown_s: f64,
-    circuit_open_threshold: u32,
-    max_retries: usize,
-    semaphore: Option<Arc<Semaphore>>,
-    health: Arc<Mutex<BackendHealth>>,
-}
-
-impl Backend {
-    fn is_available(&self, now: Instant) -> bool {
-        if self.base_url.is_empty() {
-            return false;
-        }
-        let h = lock_unpoisoned(&self.health);
-        h.cooldown_until.is_none_or(|t| now >= t)
-    }
-
-    fn is_hard_blocked(&self) -> bool {
-        let h = lock_unpoisoned(&self.health);
-        matches!(h.last_status, Some(401..=403))
-    }
-
-    fn cooldown_deadline(&self) -> Option<Instant> {
-        lock_unpoisoned(&self.health).cooldown_until
-    }
-
-    fn tripped_since(&self, now: Instant, recovery: bool, pre_failures: u32) -> bool {
-        !self.is_available(now)
-            && (!recovery
-                || self.is_hard_blocked()
-                || lock_unpoisoned(&self.health).consecutive_failures != pre_failures)
-    }
-
-    fn mark_failure(&self, err: &str, status: Option<u16>, now: Instant) {
-        let mut h = lock_unpoisoned(&self.health);
-        h.last_error = err.to_string();
-        h.last_status = status;
-        h.consecutive_failures += 1;
-        let cd = if status == Some(402) {
-            3600.0
-        } else if matches!(status, Some(401 | 403)) {
-            300.0
-        } else if h.consecutive_failures >= self.circuit_open_threshold {
-            let exp = (h.consecutive_failures - self.circuit_open_threshold + 1).min(8);
-            (self.cooldown_s * (1u32 << exp) as f64).min(600.0)
-        } else {
-            self.cooldown_s
-        };
-        h.cooldown_until = Some(now + Duration::from_secs_f64(cd));
-        h.last_probe_ok = None;
-    }
-
-    fn mark_success(&self, elapsed_ms: f64) {
-        let mut h = lock_unpoisoned(&self.health);
-        h.cooldown_until = None;
-        h.consecutive_failures = 0;
-        h.last_status = Some(200);
-        h.last_error.clear();
-        h.ewma_ms = if h.ewma_ms == 0.0 {
-            elapsed_ms
-        } else {
-            0.3 * elapsed_ms + 0.7 * h.ewma_ms
-        };
-    }
-
-    fn record_completion(&self, tok_delta: u64) {
-        let mut h = lock_unpoisoned(&self.health);
-        h.calls += 1;
-        h.tokens += tok_delta;
-    }
-
-    fn record_stream_completion(&self, chunk_delta: u64) {
-        let mut h = lock_unpoisoned(&self.health);
-        h.calls += 1;
-        h.chunks += chunk_delta;
-    }
-
-    fn snapshot(&self) -> Value {
-        self.snapshot_with_options(true)
-    }
-
-    fn public_snapshot(&self) -> Value {
-        self.snapshot_with_options(false)
-    }
-
-    fn snapshot_with_options(&self, include_error: bool) -> Value {
-        let now = Instant::now();
-        let h = lock_unpoisoned(&self.health);
-        let rem = h
-            .cooldown_until
-            .and_then(|t| t.checked_duration_since(now))
-            .map(|d| (d.as_secs_f64() * 10.0).round() / 10.0)
-            .unwrap_or(0.0);
-        let available = !self.base_url.is_empty() && rem == 0.0;
-        let circuit_open = !available
-            && (h.consecutive_failures >= self.circuit_open_threshold
-                || matches!(h.last_status, Some(401..=403)));
-        let mut obj = json!({
-            "name": self.name,
-            "model": self.model,
-            "available": available,
-            "cooldown_remaining_s": rem,
-            "consecutive_failures": h.consecutive_failures,
-            "circuit_open": circuit_open,
-            "ewma_ms": (h.ewma_ms * 10.0).round() / 10.0,
-            "calls": h.calls,
-            "tokens": h.tokens,
-            "chunks": h.chunks,
-        });
-        if include_error && let Some(map) = obj.as_object_mut() {
-            map.insert(
-                "last_error".to_string(),
-                Value::String(h.last_error.clone()),
-            );
-        }
-        obj
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2075,6 +1924,7 @@ async fn handle_chat_completions(
     let fast = !is_private && is_fast_scout_request(&payload);
     let inter_synth = !is_private && !fast && is_intermediate_synthesis_request(&payload);
     let mut candidates = ordered_backends(&state.backends, &req_model, fast || inter_synth);
+    let single_pinned_candidate = candidates.len() == 1;
     let now = Instant::now();
 
     // If all backends are cooling down, allow probing the earliest-expiring non-auth-blocked one once.
@@ -2116,7 +1966,8 @@ async fn handle_chat_completions(
             continue;
         }
         if !probe_local_backend(&state.client, b).await {
-            b.mark_failure("probe failed", None, Instant::now());
+            let probe_cap = single_pinned_candidate.then_some(SINGLE_PINNED_PROBE_MAX_COOLDOWN_S);
+            b.mark_failure_capped("probe failed", None, Instant::now(), probe_cap);
             errs.push(format!("{}: probe failed", b.name));
             continue;
         }
@@ -2252,7 +2103,9 @@ async fn handle_chat_completions(
                             let short = truncate_utf8(&String::from_utf8_lossy(&err_bytes), 180);
                             format!("HTTP {status}: {short}")
                         };
-                        b.mark_failure(&fail_detail, Some(status), Instant::now());
+                        let fail_cap =
+                            single_pinned_candidate.then_some(SINGLE_PINNED_PROBE_MAX_COOLDOWN_S);
+                        b.mark_failure_capped(&fail_detail, Some(status), Instant::now(), fail_cap);
                         errs.push(format!("{}: HTTP {status}", b.name));
                         break;
                     }
@@ -2392,7 +2245,9 @@ async fn handle_chat_completions(
                         tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                         continue;
                     }
-                    b.mark_failure("connect/request failed", None, Instant::now());
+                    let fail_cap =
+                        single_pinned_candidate.then_some(SINGLE_PINNED_PROBE_MAX_COOLDOWN_S);
+                    b.mark_failure_capped("connect/request failed", None, Instant::now(), fail_cap);
                     errs.push(format!("{}: connect/request failed", b.name));
                     break;
                 }
@@ -2410,8 +2265,14 @@ async fn handle_chat_completions(
     }))
     .into_response();
     *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    let retry_after_hdr =
+        if single_pinned_candidate && !candidates.iter().any(|b| b.is_hard_blocked()) {
+            HeaderValue::from_static("5")
+        } else {
+            HeaderValue::from_static("60")
+        };
     resp.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        .insert(header::RETRY_AFTER, retry_after_hdr);
     resp
 }
 

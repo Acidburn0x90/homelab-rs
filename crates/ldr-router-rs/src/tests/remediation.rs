@@ -597,3 +597,82 @@ fn test_is_healthcheck_arg_detection() {
     assert!(!is_healthcheck_arg(["ldr-router-rs"]));
     assert!(!is_healthcheck_arg(["ldr-router-rs", "--version"]));
 }
+
+#[tokio::test]
+async fn test_p0_1_single_pinned_backend_probe_failure_caps_cooldown_at_15s() {
+    let reloading_mock = Router::new().route(
+        "/v1/models",
+        get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "reloading") }),
+    );
+    let l_reload = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_reload = l_reload.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_reload, reloading_mock).await;
+    });
+
+    let primary = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: format!("http://127.0.0.1:{p_reload}/v1"),
+        model: "mistral5-nano".to_string(),
+        api_key: String::new(),
+        timeout_s: 2,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(1))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let fast_healthy = Backend {
+        name: "mainpc-2060-qwen35".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "qwen3.5-4b".to_string(),
+        api_key: String::new(),
+        timeout_s: 2,
+        cooldown_s: 20.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: None,
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+
+    let state = AppState {
+        backends: vec![primary.clone(), fast_healthy],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("pin-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+
+    let client = reqwest::Client::new();
+    for _ in 0..6 {
+        let resp = client
+            .post(format!("http://127.0.0.1:{p_rt}/v1/chat/completions"))
+            .bearer_auth("pin-key")
+            .json(&json!({
+                "model": "mistral5-nano",
+                "stream": false,
+                "messages": [{"role": "user", "content": "synthesize chapter"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    let snap = primary.public_snapshot();
+    let rem = snap["cooldown_remaining_s"].as_f64().unwrap_or(999.0);
+    assert!(
+        rem <= 15.0,
+        "single pinned backend probe failures must cap cooldown <= 15s (not spiral to 600s), got {rem}s: {snap}"
+    );
+}

@@ -739,3 +739,871 @@ and reduces peak memory to **2.1 GB VRAM** under 32k context [3].";
         assert!(verdict.confidence <= 0.70);
     }
 }
+
+fn build_minimal_pdf(lines: &[&str]) -> Vec<u8> {
+    let mut stream = String::from("BT\n/F1 12 Tf\n40 740 Td\n");
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            stream.push_str("0 -16 Td\n");
+        }
+        let esc = line
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        stream.push_str(&format!("({esc}) Tj\n"));
+    }
+    stream.push_str("ET\n");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = [0usize; 6];
+
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets[3] = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+    );
+
+    offsets[4] = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            stream.len(),
+            stream
+        )
+        .as_bytes(),
+    );
+
+    offsets[5] = pdf.len();
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for off in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[tokio::test]
+async fn test_p0_1_chat_completion_retries_transient_503_and_deep_skips_critique_on_failed_synthesis()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let prod_policy = http_retry::ChatRetryPolicy::production();
+    assert_eq!(prod_policy.max_retries, 4);
+    let total_prod_ms: u128 = (0..prod_policy.max_retries)
+        .map(|a| prod_policy.compute_delay(a, None, "prod-url").as_millis())
+        .sum();
+    assert!(
+        (50_000..=62_000).contains(&total_prod_ms),
+        "production retry schedule must span ~50-60s to absorb mistral5-nano reload, got {total_prod_ms}ms"
+    );
+
+    // 1. call_chat_completion retries HTTP 503 (3 consecutive 503s -> 200 OK on 4th try).
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let h1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l1.accept().await else {
+                break;
+            };
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut s).await;
+                if n < 3 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 9\r\nConnection: close\r\n\r\nreloading";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = json!({
+                        "choices": [{"message": {"content": "Recovered after 3 transient 503s"}}]
+                    })
+                    .to_string();
+                    write_http_response(&mut s, "application/json", &body).await;
+                }
+            });
+        }
+    });
+
+    let client = build_http_client();
+    let payload = json!({"model": "m", "stream": false, "messages": []});
+    let out = call_chat_completion(
+        &client,
+        &format!("http://{a1}/v1/chat/completions"),
+        None,
+        &payload,
+        Duration::from_secs(3),
+    )
+    .await;
+    h1.abort();
+    assert_eq!(
+        out.as_deref(),
+        Ok("Recovered after 3 transient 503s"),
+        "call_chat_completion must retry transient 503s and recover: {out:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    // 1b. call_chat_completion also retries transient connection close/reset before response headers.
+    let reset_hits = Arc::new(AtomicUsize::new(0));
+    let rh_srv = Arc::clone(&reset_hits);
+    let lr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ar = lr.local_addr().unwrap();
+    let hr = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = lr.accept().await else {
+                break;
+            };
+            let n = rh_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut s).await;
+                if n < 2 {
+                    drop(s);
+                } else {
+                    let body = json!({
+                        "choices": [{"message": {"content": "Recovered after 2 socket drops"}}]
+                    })
+                    .to_string();
+                    write_http_response(&mut s, "application/json", &body).await;
+                }
+            });
+        }
+    });
+    let out_reset = call_chat_completion(
+        &client,
+        &format!("http://{ar}/v1/chat/completions"),
+        None,
+        &payload,
+        Duration::from_secs(3),
+    )
+    .await;
+    hr.abort();
+    assert_eq!(out_reset.as_deref(), Ok("Recovered after 2 socket drops"));
+    assert_eq!(reset_hits.load(Ordering::SeqCst), 3);
+
+    // 2. run_deep skips --critique when synthesis chapters failed with "Final synthesis failed:" and keeps status == "failed".
+    let critic_hits = Arc::new(AtomicUsize::new(0));
+    let critic_hits_srv = Arc::clone(&critic_hits);
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let base = format!("http://{a2}");
+    let h2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l2.accept().await else {
+                break;
+            };
+            let ch = Arc::clone(&critic_hits_srv);
+            tokio::spawn(async move {
+                let Some((_m, target, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/primary/v1/chat/completions") {
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfatal";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if target.starts_with("/fast/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if prompt.starts_with("[Critique]") {
+                        ch.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let content = if prompt.contains("chapter titles") {
+                        json!(["Architecture", "Benchmarks"]).to_string()
+                    } else if prompt.contains("search queries") {
+                        json!(["zfs bench q1", "zfs bench q2"]).to_string()
+                    } else {
+                        "- Extracted fact [1].".to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]}).to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else if target.starts_with("/search") {
+                    let resp = json!({
+                        "results": [
+                            {"url": "https://lwn.net/Articles/101/", "title": "ZFS Study 1", "content": "ZFS benchmark 1."},
+                            {"url": "https://kernel.org/doc/102", "title": "ZFS Study 2", "content": "ZFS benchmark 2."},
+                            {"url": "https://usenix.org/paper/103", "title": "ZFS Study 3", "content": "ZFS benchmark 3."}
+                        ]
+                    })
+                    .to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else {
+                    write_http_response(&mut s, "text/plain", "not found").await;
+                }
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("p0_1_skip_critique_on_failed_synth");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("hist.json"),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/api/search"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 2,
+        repair_concurrency: 1,
+    };
+    let deep_out = run_deep(
+        &client,
+        &cfg,
+        "OpenZFS ARC Cache Eviction",
+        None,
+        &vault,
+        2,
+        Some("systems-and-hardware"),
+        Some("p0-1-failed-synth"),
+        None,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    h2.abort();
+    let _ = fs::remove_dir_all(&vault);
+
+    assert_eq!(
+        critic_hits.load(Ordering::SeqCst),
+        0,
+        "run_deep must skip --critique LLM calls when synthesis chapters failed"
+    );
+    assert_eq!(deep_out.quality.status, "failed");
+    assert!(!deep_out.quality.passed);
+}
+
+#[tokio::test]
+async fn test_p1_1_blind_critic_err_fails_closed_and_gate_demotes_1_defect_and_skipped() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let h1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l1.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut s).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("p1_1_critic_fail_closed");
+    let cfg = Config {
+        fast_llm_url: format!("http://{a1}/fast/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("http://{a1}/primary/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("hist.json"),
+        searxng_url: format!("http://{a1}"),
+        offline_wiki_url: format!("http://{a1}"),
+        wiki_api_url: format!("http://{a1}/api"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 1,
+        repair_concurrency: 1,
+    };
+    let sources = vec![Source {
+        index: 1,
+        url: "https://lwn.net/Articles/1/".into(),
+        title: "Source 1".into(),
+        snippet: "Measured 10 ms latency.".into(),
+        excerpt: "Measured 10 ms latency.".into(),
+    }];
+    let client = build_http_client();
+    let err_report = run_blind_critique(
+        &client,
+        &cfg,
+        "Kernel Latency",
+        "Measured 10 ms latency [1].",
+        &sources,
+    )
+    .await;
+    h1.abort();
+    let _ = fs::remove_dir_all(&vault);
+
+    assert!(
+        !err_report.passed,
+        "run_blind_critique on LLM Err must fail closed (passed: false), got: {err_report:?}"
+    );
+    assert!(
+        !err_report.summary.starts_with("Critique skipped:"),
+        "LLM Err must report failure rather than silent skip: {err_report:?}"
+    );
+
+    let base_verdict = || QualityVerdict {
+        status: "verified".to_string(),
+        passed: true,
+        confidence: 0.92,
+        word_count: 520,
+        unique_urls: 5,
+        inline_citations: 10,
+        failed_sections: 0,
+        reasons: Vec::new(),
+    };
+
+    // 1. Critic LLM Err -> demotes verified -> needs_review
+    let mut v_err = base_verdict();
+    apply_critique_gate(&mut v_err, Some(&err_report));
+    assert_eq!(v_err.status, "needs_review");
+    assert!(!v_err.passed);
+
+    // 2. "Critique skipped: ..." -> demotes verified -> needs_review
+    let mut v_skip = base_verdict();
+    let skipped = CritiqueReport {
+        passed: false,
+        issues: Vec::new(),
+        summary: "Critique skipped: zero sources retrieved".to_string(),
+    };
+    apply_critique_gate(&mut v_skip, Some(&skipped));
+    assert_eq!(v_skip.status, "needs_review");
+    assert!(!v_skip.passed);
+
+    // 3. 1 genuine defect -> demotes verified -> needs_review
+    let mut v_one = base_verdict();
+    let one_defect = CritiqueReport {
+        passed: false,
+        issues: vec!["Claim [1] fabricates 99.4% throughput absent from source [1].".into()],
+        summary: "One fabricated metric.".into(),
+    };
+    apply_critique_gate(&mut v_one, Some(&one_defect));
+    assert_eq!(v_one.status, "needs_review");
+    assert!(!v_one.passed);
+
+    // 4. 2 genuine defects -> demotes verified -> needs_review
+    let mut v_two = base_verdict();
+    let two_defects = CritiqueReport {
+        passed: false,
+        issues: vec![
+            "Claim [1] fabricates 99.4% throughput.".into(),
+            "Claim [2] contradicts measured 14 ms latency.".into(),
+        ],
+        summary: "Two defects.".into(),
+    };
+    apply_critique_gate(&mut v_two, Some(&two_defects));
+    assert_eq!(v_two.status, "needs_review");
+    assert!(!v_two.passed);
+}
+
+#[tokio::test]
+async fn test_p0_2_symmetric_2800_char_critique_chapter_synced_summary_repair_and_heading_strip() {
+    // 1. Consecutive duplicate `## Executive Summary` headings stripped cleanly.
+    let dup_exec =
+        "## Executive Summary\n\n## Executive Summary\n\nKey latency result is 42 ms [1].";
+    let stripped = strip_leading_duplicate_heading(dup_exec, "Executive Summary");
+    assert_eq!(stripped, "Key latency result is 42 ms [1].");
+
+    // 2. Full 3-chapter (15-source) run_deep verifying:
+    //    - Critic receives full 2,800-char source excerpts (seeing tail fact at ~2,550 chars, well past 933-char old cap)
+    //    - Exec Summary uses max_tokens >= 1500 when reasoning_budget_tokens > 0
+    //    - Repair Summary receives repaired chapters_md in context and strips duplicate headings.
+    let critique_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let exec_max_tokens: Arc<std::sync::Mutex<Vec<u64>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let repair_summary_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let cp_srv = Arc::clone(&critique_prompts);
+    let em_srv = Arc::clone(&exec_max_tokens);
+    let rsp_srv = Arc::clone(&repair_summary_prompts);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let cp = Arc::clone(&cp_srv);
+            let em = Arc::clone(&em_srv);
+            let rsp = Arc::clone(&rsp_srv);
+            let b = base_srv.clone();
+            tokio::spawn(async move {
+                let Some((_m, target, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/primary/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let max_tok = req_json
+                        .get("max_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let content = if prompt.starts_with("[Exec Summary]") {
+                        em.lock().unwrap().push(max_tok);
+                        "## Executive Summary\n\n## Executive Summary\n\nInitial summary claims 91.7% speculative hit rate [1] and 42 ms tail latency [2][3]."
+                            .to_string()
+                    } else if prompt.starts_with("[Repair Chapter") {
+                        make_long_prose(
+                            "Repaired chapter confirms TAIL_ANCHOR_LATENCY_42MS verified without speculative percentage.",
+                            &[1, 2, 3],
+                        )
+                    } else if prompt.starts_with("[Repair Summary]") {
+                        rsp.lock().unwrap().push(prompt.to_string());
+                        "## Executive Summary\n\nSynchronized summary confirms TAIL_ANCHOR_LATENCY_42MS verified [1][2][3]."
+                            .to_string()
+                    } else if prompt.starts_with("[Ch 1/") {
+                        make_long_prose(
+                            "Initial chapter 1 claims 91.7% speculative hit rate alongside TAIL_ANCHOR_LATENCY_42MS.",
+                            &[1, 2, 3],
+                        )
+                    } else {
+                        make_long_prose(
+                            "Chapter analysis confirms deterministic throughput across kernel queues.",
+                            &[6, 7, 11],
+                        )
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]}).to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else if target.starts_with("/fast/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = if prompt.starts_with("[Critique]") {
+                        cp.lock().unwrap().push(prompt.to_string());
+                        let draft_part = prompt
+                            .split("Raw Numbered Source Excerpts:")
+                            .next()
+                            .unwrap_or(prompt);
+                        if draft_part.contains("91.7% speculative hit rate") {
+                            json!({
+                                "passed": false,
+                                "issues": ["Claim [1] fabricates '91.7% speculative hit rate' not in excerpt [1]."],
+                                "summary": "Unsupported 91.7% figure."
+                            })
+                            .to_string()
+                        } else {
+                            json!({
+                                "passed": true,
+                                "issues": [],
+                                "summary": "No factual defects found."
+                            })
+                            .to_string()
+                        }
+                    } else if prompt.contains("chapter titles") {
+                        json!(["Architecture", "Benchmarks", "Deployment"]).to_string()
+                    } else if prompt.starts_with("[Scout 1/") {
+                        json!(["q_chap1"]).to_string()
+                    } else if prompt.starts_with("[Scout 2/") {
+                        json!(["q_chap2"]).to_string()
+                    } else if prompt.starts_with("[Scout 3/") {
+                        json!(["q_chap3"]).to_string()
+                    } else {
+                        "- Extracted TAIL_ANCHOR_LATENCY_42MS [1].".to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]}).to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else if target.starts_with("/search") {
+                    let batch = if target.contains("q_chap1") {
+                        1
+                    } else if target.contains("q_chap2") {
+                        2
+                    } else {
+                        3
+                    };
+                    let mut arr = Vec::new();
+                    for k in 1..=5 {
+                        let id = (batch - 1) * 5 + k;
+                        arr.push(json!({
+                            "url": format!("{b}/src{id}"),
+                            "title": format!("Kernel Queue Source {id}"),
+                            "content": format!("Kernel queue benchmark source {id}.")
+                        }));
+                    }
+                    let resp = json!({"results": arr}).to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else if target.starts_with("/src") {
+                    // Place TAIL_ANCHOR_LATENCY_42MS at ~2,550 chars (inside 2,800 MAX_PAGE_CHARS, past 933-char truncation).
+                    let filler = "kernel queue scheduling telemetry measurement ".repeat(55);
+                    let html = format!(
+                        "<html><body><p>{filler} TAIL_ANCHOR_LATENCY_42MS end.</p></body></html>"
+                    );
+                    write_http_response(&mut s, "text/html", &html).await;
+                } else {
+                    write_http_response(&mut s, "text/plain", "not found").await;
+                }
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("p0_2_symmetric_critique_and_repair");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("hist.json"),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/api/search"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 2,
+        repair_concurrency: 1,
+    };
+    let client = build_http_client();
+    let deep_out = run_deep(
+        &client,
+        &cfg,
+        "Kernel Queue Telemetry Scheduling",
+        None,
+        &vault,
+        3,
+        Some("systems-and-hardware"),
+        Some("p0-2-sym"),
+        None,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    server.abort();
+
+    assert_eq!(deep_out.unique_urls, 15);
+    let recorded_critiques = critique_prompts.lock().unwrap().clone();
+    assert!(
+        recorded_critiques
+            .iter()
+            .any(|p| p.contains("TAIL_ANCHOR_LATENCY_42MS")),
+        "Blind Critic must receive full 2,800-char source excerpts even across a 15-source dossier"
+    );
+    let recorded_max_toks = exec_max_tokens.lock().unwrap().clone();
+    assert!(
+        recorded_max_toks.first().copied().unwrap_or(0) >= 1500,
+        "Exec Summary with reasoning_budget_tokens > 0 must request >= 1500 max_tokens, got: {recorded_max_toks:?}"
+    );
+    let recorded_rep_sum = repair_summary_prompts.lock().unwrap().clone();
+    assert!(
+        !recorded_rep_sum.is_empty()
+            && recorded_rep_sum[0]
+                .contains("Repaired chapter confirms TAIL_ANCHOR_LATENCY_42MS verified"),
+        "Repair Summary must receive repaired chapters_md in context, got: {recorded_rep_sum:?}"
+    );
+
+    let note_text = fs::read_to_string(&deep_out.note_path).unwrap();
+    assert_eq!(
+        note_text.matches("## Executive Summary").count(),
+        1,
+        "dossier must contain exactly one `## Executive Summary` heading"
+    );
+    assert_eq!(
+        deep_out.quality.status, "verified",
+        "repaired dossier must pass symmetric re-critique as verified: {:?}",
+        deep_out.quality
+    );
+    let _ = fs::remove_dir_all(&vault);
+}
+
+#[tokio::test]
+async fn test_p0_3_arxiv_stopword_mirror_dedup_seeding_section_excerpt_and_anti_echo_prompt() {
+    // Part A: "arXiv" stopword & arXiv:ID designator stripped from academic queries (never Tier-3).
+    let q_concise = federated::concise_academic_query(
+        "Evaluate arXiv:2405.12345v2 speculative decoding kv-cache",
+        4,
+    );
+    let q_low = q_concise.to_ascii_lowercase();
+    assert!(
+        !q_low.contains("arxiv") && !q_low.contains("2405.12345"),
+        "concise_academic_query must strip arXiv designator and 'arxiv' stopword, got: {q_concise}"
+    );
+    let facets = federated::distill_academic_facets(
+        "Benchmark (arXiv:2405.12345v2)—Block-H64 sparse attention",
+        3,
+    );
+    for f in &facets {
+        let fl = f.to_ascii_lowercase();
+        assert!(
+            !fl.contains("arxiv") && !fl.contains("2405.12345"),
+            "distill_academic_facets must not promote 'arXiv' to Tier-3, got: {facets:?}"
+        );
+    }
+    assert_eq!(
+        arxiv::extract_explicit_arxiv_ids_from_text(
+            "Compare (arXiv:2405.12345v2)—Block-H64 vs https://arxiv.org/pdf/2406.01234.pdf?"
+        ),
+        vec!["2405.12345".to_string(), "2406.01234".to_string()]
+    );
+
+    // Part B: Canonical arXiv mirror deduplication across all mirror hosts + filter ephemeral /list/.../current.
+    let mirror_urls = [
+        "https://arxiv.org/abs/2405.12345v1",
+        "https://arxiv.org/pdf/2405.12345v2.pdf",
+        "https://ar5iv.labs.arxiv.org/html/2405.12345",
+        "https://arxivb.org/abs/2405.12345",
+        "https://papers.cool/arxiv/2405.12345",
+        "https://arxiv.deeppaper.ai/paper/2405.12345",
+        "https://arxiv.science/abs/2405.12345",
+        "https://alphaxiv.org/abs/2405.12345",
+        "https://paperswithcode.co/papers/2405.12345",
+        "https://huggingface.co/papers/2405.12345",
+        "https://arxiv.org/list/cs.AI/current",
+    ];
+    let l_sx = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_sx = l_sx.local_addr().unwrap();
+    let results_json = json!({
+        "results": mirror_urls.iter().enumerate().map(|(i, u)| json!({
+            "url": u,
+            "title": format!("Mirror Title {i}"),
+            "content": format!("Mirror snippet {i} for speculative decoding")
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+    let h_sx = tokio::spawn(async move {
+        if let Ok((mut s, _)) = l_sx.accept().await {
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "application/json", &results_json).await;
+        }
+    });
+    let client = build_http_client();
+    let sx_cands = searxng_search(
+        &client,
+        &format!("http://{a_sx}"),
+        None,
+        "speculative decoding",
+        "yahoo",
+    )
+    .await;
+    h_sx.abort();
+    let seen_empty = HashSet::new();
+    let (deduped, _, _) = federated::dedup_and_merge_candidates(vec![(0, sx_cands)], &seen_empty);
+    assert_eq!(
+        deduped.len(),
+        1,
+        "all 10 arXiv mirrors must collapse to 1 slot and ephemeral /list/cs.AI/current must be dropped, got: {:?}",
+        deduped
+            .iter()
+            .map(|(_, c)| &c.canonical_url)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        deduped[0].1.canonical_url,
+        "https://arxiv.org/abs/2405.12345"
+    );
+
+    // Part C: Direct arXiv:ID seeding via id_list=<ids> pinned as top source (exempt from host budget).
+    let id_list_queries: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let idq_srv = Arc::clone(&id_list_queries);
+    let l_seed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_seed = l_seed.local_addr().unwrap();
+    let h_seed = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l_seed.accept().await else {
+                break;
+            };
+            let idq = Arc::clone(&idq_srv);
+            tokio::spawn(async move {
+                let Some((_m, target, _b)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/arxiv") {
+                    idq.lock().unwrap().push(target.clone());
+                    let atom = if target.contains("id_list=2405.12345") {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <feed xmlns="http://www.w3.org/2005/Atom">
+                          <entry>
+                            <id>http://arxiv.org/abs/2405.12345v2</id>
+                            <published>2024-05-20T00:00:00Z</published>
+                            <title>Block-Sparse Speculative Decoding Target Paper</title>
+                            <summary>Target paper achieving 3.7x speculative throughput.</summary>
+                          </entry>
+                        </feed>"#
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>"#
+                    };
+                    write_http_response(&mut s, "application/atom+xml", atom).await;
+                } else if target.starts_with("/search") {
+                    let resp = json!({
+                        "results": [
+                            {"url": "https://arxiv.org/abs/2401.00001", "title": "Other Paper 1", "content": "speculative decoding"},
+                            {"url": "https://arxiv.org/abs/2401.00002", "title": "Other Paper 2", "content": "speculative decoding"},
+                            {"url": "https://arxiv.org/abs/2401.00003", "title": "Other Paper 3", "content": "speculative decoding"},
+                            {"url": "https://github.com/org/spec-dec", "title": "Speculative Repo", "content": "speculative decoding"}
+                        ]
+                    })
+                    .to_string();
+                    write_http_response(&mut s, "application/json", &resp).await;
+                } else {
+                    write_http_response(&mut s, "application/json", r#"{"results":[],"hits":[]}"#)
+                        .await;
+                }
+            });
+        }
+    });
+    let mut fed_cfg = federated::FederatedConfig::from_sources(
+        Path::new("/tmp"),
+        |_| Some("1".to_string()),
+        &format!("http://{a_seed}"),
+    );
+    fed_cfg.enabled = true;
+    fed_cfg.arxiv_base_url = format!("http://{a_seed}/arxiv");
+    fed_cfg.openalex_base_url = format!("http://{a_seed}/empty");
+    fed_cfg.crossref_base_url = format!("http://{a_seed}/empty");
+    fed_cfg.hn_base_url = format!("http://{a_seed}/empty");
+    fed_cfg.brave_api_key = None;
+    let mut seen_seed = HashSet::new();
+    let (seeded_cands, _) = concurrent_search_and_dedup_with_federated(
+        &client,
+        &format!("http://{a_seed}"),
+        None,
+        "Analyze arXiv:2405.12345 speculative decoding for research-rs",
+        "ai-and-ml",
+        &["speculative decoding".to_string()],
+        "yahoo",
+        3,
+        &mut seen_seed,
+        &fed_cfg,
+    )
+    .await;
+    h_seed.abort();
+    assert!(
+        id_list_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("id_list=2405.12345")),
+        "explicit arXiv:ID in topic must query id_list=2405.12345 directly before scouting"
+    );
+    assert_eq!(
+        seeded_cands.first().map(|c| c.canonical_url.as_str()),
+        Some("https://arxiv.org/abs/2405.12345"),
+        "seeded arXiv paper must be pinned as top mandatory source"
+    );
+
+    // Part D: Section-aware arXiv HTML excerpting (Abstract + Results within 2,800 chars) + pdftotext fallback.
+    let intro_filler = "Background motivation and general transformer preliminaries. ".repeat(90);
+    let long_latexml = format!(
+        "<html><body><article><h1 class=\"ltx_title\">Speculative Kernel Paper</h1>\
+         <div class=\"ltx_abstract\"><h6>Abstract</h6><p>We present SpecKernel for low-latency decoding.</p></div>\
+         <section><h2>1 Introduction</h2><p>{intro_filler}</p></section>\
+         <section><h2>4 Experiments and Results</h2><p>On A100 GPUs, SpecKernel achieves 3.7x throughput and 94.8% acceptance rate.</p></section>\
+         </article></body></html>"
+    );
+    let pdf_bytes = build_minimal_pdf(&[
+        "Abstract",
+        "PDF fallback paper introduces CompactKV quantization.",
+        "4 Experimental Evaluation",
+        "CompactKV reaches 91.2% recall at 2.4x memory reduction.",
+    ]);
+    let l_fetch = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_fetch = l_fetch.local_addr().unwrap();
+    let h_fetch = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l_fetch.accept().await else {
+                break;
+            };
+            let html_body = long_latexml.clone();
+            let pdf_body = pdf_bytes.clone();
+            tokio::spawn(async move {
+                let Some((_m, target, _b)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target == "/html/2405.12345" {
+                    write_http_response(&mut s, "text/html", &html_body).await;
+                } else if target == "/html/2405.99999" {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if target == "/pdf/2405.99999" || target == "/pdf/2405.99999.pdf" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pdf_body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&pdf_body).await;
+                } else {
+                    write_http_response(
+                        &mut s,
+                        "text/html",
+                        "<html><body><p>Abs fallback only.</p></body></html>",
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let cand_html = SearchCandidate {
+        canonical_url: format!("http://{a_fetch}/abs/2405.12345"),
+        title: "SpecKernel".into(),
+        snippet: "fallback".into(),
+        ..Default::default()
+    };
+    let html_excerpt = fetch_page_excerpt_with_policy(
+        &cand_html,
+        Some(&format!("http://{a_fetch}/html/2405.12345")),
+        |a| a == a_fetch,
+    )
+    .await;
+    assert!(html_excerpt.chars().count() <= MAX_PAGE_CHARS);
+    assert!(
+        html_excerpt.contains("SpecKernel for low-latency decoding")
+            && html_excerpt.contains("3.7x throughput and 94.8% acceptance rate"),
+        "section-aware arXiv HTML excerpt must preserve Abstract + Results within 2,800 chars, got: {html_excerpt}"
+    );
+
+    let cand_pdf = SearchCandidate {
+        canonical_url: format!("http://{a_fetch}/abs/2405.99999"),
+        title: "CompactKV".into(),
+        snippet: "fallback".into(),
+        ..Default::default()
+    };
+    let pdf_excerpt = fetch_page_excerpt_with_policy(
+        &cand_pdf,
+        Some(&format!("http://{a_fetch}/html/2405.99999")),
+        |a| a == a_fetch,
+    )
+    .await;
+    h_fetch.abort();
+    assert!(
+        pdf_excerpt.contains("CompactKV") && pdf_excerpt.contains("91.2% recall"),
+        "when /html/<id> 404s, pdftotext fallback must extract PDF text before falling back to /abs/, got: {pdf_excerpt}"
+    );
+
+    // Part E: Anti-prompt-echoing synthesis prompt discipline.
+    let sys_low = SYSTEM_PROMPT_SYNTHESIS_ANALYST.to_ascii_lowercase();
+    assert!(
+        sys_low.contains("research-rs") && sys_low.contains("literally"),
+        "SYSTEM_PROMPT_SYNTHESIS_ANALYST must forbid attaching external [n] citations to local prompt identifiers unless literally in source [n]"
+    );
+}

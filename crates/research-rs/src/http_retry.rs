@@ -129,16 +129,76 @@ pub(crate) fn is_transient_chat_send_error(err: &reqwest::Error) -> bool {
     false
 }
 
+const MAX_GET_ATTEMPTS: usize = 3;
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub(crate) fn parse_retry_after_ms(retry_after: Option<&str>) -> Option<u64> {
+    let raw = retry_after?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(((secs * 1000.0).round() as u64).min(MAX_RETRY_AFTER_MS));
+        }
+        return None;
+    }
+    // RFC 7231 IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day = parts[1].parse::<i64>().ok()?;
+    let month = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year = parts[3].parse::<i64>().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 || !(1..=31).contains(&day) {
+        return None;
+    }
+    let hour = hms[0].parse::<i64>().ok()?;
+    let minute = hms[1].parse::<i64>().ok()?;
+    let second = hms[2].parse::<i64>().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let target_unix =
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(
+        ((target_unix - now_unix).max(0) as u64)
+            .saturating_mul(1000)
+            .min(MAX_RETRY_AFTER_MS),
+    )
+}
+
 fn compute_retry_delay(
     retry_after: Option<&str>,
     req_timeout: Duration,
     provider: &str,
+    attempt: usize,
 ) -> Duration {
-    let base_ms = retry_after
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|secs| ((secs * 1000.0).round() as u64).min(MAX_RETRY_AFTER_MS))
-        .unwrap_or(150);
+    let base_ms = parse_retry_after_ms(retry_after)
+        .unwrap_or_else(|| 150u64.saturating_mul(attempt as u64 + 1));
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -157,7 +217,7 @@ pub(crate) async fn send_get_capped_with_retry(
     max_bytes: usize,
     build_req: impl Fn() -> RequestBuilder,
 ) -> Option<Vec<u8>> {
-    for attempt in 0..2 {
+    for attempt in 0..MAX_GET_ATTEMPTS {
         let mut resp = match build_req().send().await {
             Ok(r) => r,
             Err(e) => {
@@ -167,14 +227,16 @@ pub(crate) async fn send_get_capped_with_retry(
         };
         let status = resp.status();
         let code = status.as_u16();
-        if matches!(code, 429 | 503) && attempt == 0 {
+        if matches!(code, 429 | 503) && attempt + 1 < MAX_GET_ATTEMPTS {
             let retry_hdr = resp
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok());
-            let delay = compute_retry_delay(retry_hdr, req_timeout, provider);
+            let delay = compute_retry_delay(retry_hdr, req_timeout, provider, attempt);
             eprintln!(
-                "[research-rs] {provider} HTTP {code}, retrying once after {}ms",
+                "[research-rs] {provider} HTTP {code}, retrying attempt {}/{} after {}ms",
+                attempt + 2,
+                MAX_GET_ATTEMPTS,
                 delay.as_millis()
             );
             tokio::time::sleep(delay).await;

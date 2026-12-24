@@ -145,6 +145,48 @@ fn scrub_repaired_chapters_leak(s: &str) -> String {
     out.trim().to_string()
 }
 
+fn has_valid_markdown_table(md: &str) -> bool {
+    md.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with('|') && t.ends_with('|') && t.len() >= 3
+    })
+}
+
+pub(crate) fn has_malformed_or_oversized_table(md: &str) -> bool {
+    let mut rows = 0usize;
+    let mut expected_cols: Option<usize> = None;
+    for line in md.lines() {
+        let t = line.trim();
+        if !t.starts_with('|') {
+            continue;
+        }
+        if !t.ends_with('|') || t.len() < 3 {
+            return true;
+        }
+        let cols = t.matches('|').count();
+        if cols < 3 {
+            return true;
+        }
+        match expected_cols {
+            Some(exp) if exp != cols => return true,
+            None => expected_cols = Some(cols),
+            _ => {}
+        }
+        rows += 1;
+        if rows > 10 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn repair_preserves_table_rows(old: &str, new: &str) -> bool {
+    if has_malformed_or_oversized_table(new) {
+        return false;
+    }
+    !has_valid_markdown_table(old) || has_valid_markdown_table(new)
+}
+
 pub(crate) fn clean_exec_summary_output(raw: &str, topic: &str) -> String {
     let no_topic = strip_leading_duplicate_heading(raw.trim(), topic);
     let no_exec = strip_leading_duplicate_heading(no_topic.trim(), "Executive Summary");
@@ -376,10 +418,17 @@ pub(crate) async fn run_bounded_repair_loop(
                 }
             }
         }
+        let prev_exec_summary = exec_summary.clone();
+        let prev_chapters = chapters_md.to_vec();
+        let prev_chapter_reports = bundle.chapter_reports.clone();
+        let prev_summary_report = bundle.summary_report.clone();
+        let prev_combined = bundle.combined.clone();
         repaired_results.sort_by_key(|(idx, _)| *idx);
         let mut modified_chapters: Vec<usize> = Vec::new();
         for (idx, cleaned) in repaired_results {
-            if let Some(slot) = chapters_md.get_mut(idx) {
+            if let Some(slot) = chapters_md.get_mut(idx)
+                && repair_preserves_table_rows(&slot.1, &cleaned)
+            {
                 slot.1 = cleaned;
                 modified_chapters.push(idx);
             }
@@ -438,6 +487,7 @@ pub(crate) async fn run_bounded_repair_loop(
                     && !repaired
                         .to_ascii_lowercase()
                         .contains("final synthesis failed")
+                    && repair_preserves_table_rows(&prev_exec_summary, &repaired)
                 {
                     *exec_summary = repaired;
                     pass_repaired = true;
@@ -448,7 +498,6 @@ pub(crate) async fn run_bounded_repair_loop(
         if !pass_repaired {
             break;
         }
-        ever_repaired = true;
         if bundle.chapter_reports.len() == chapters_md.len() && !all_sources.is_empty() {
             for &idx in &modified_chapters {
                 if let Some((section_title, chapter_body)) = chapters_md.get(idx) {
@@ -485,7 +534,17 @@ pub(crate) async fn run_bounded_repair_loop(
             .await;
         }
         let new_defects = bundle_unclamped_defect_count(&bundle);
-        if bundle.combined.passed || new_defects == 0 || new_defects >= prev_defects {
+        let accepted = bundle.combined.passed || new_defects == 0 || new_defects < prev_defects;
+        if !accepted {
+            *exec_summary = prev_exec_summary;
+            chapters_md.clone_from_slice(&prev_chapters);
+            bundle.chapter_reports = prev_chapter_reports;
+            bundle.summary_report = prev_summary_report;
+            bundle.combined = prev_combined;
+            break;
+        }
+        ever_repaired = true;
+        if bundle.combined.passed || new_defects == 0 {
             break;
         }
         prev_defects = new_defects;

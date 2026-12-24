@@ -4,6 +4,7 @@ mod critique;
 mod federated;
 mod http_retry;
 mod repair;
+mod source_filter;
 use critique::{apply_critique_gate, run_blind_critique, run_deep_symmetric_critique};
 use federated::{
     FederatedConfig, RetrievalStats, arxiv_html_url_for, dedup_and_merge_candidates,
@@ -1606,6 +1607,9 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
     let has_topic_entities = !topic_entity_tokens(topic).is_empty();
     let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(remaining_candidates.len());
     for (rank, cand) in remaining_candidates {
+        if source_filter::is_off_topic_web_dev_candidate(topic, domain, &cand) {
+            continue;
+        }
         let (entity_hits, total_score) =
             topic_relevance_detail(topic, &cand.title, &cand.canonical_url, &cand.snippet);
         let host = Url::parse(&cand.canonical_url)
@@ -2885,6 +2889,9 @@ fn is_non_defect_critique_line(issue: &str) -> bool {
     }
 
     if is_negated_caveat_critique_line(issue, &low) {
+        return true;
+    }
+    if critique::is_self_contradictory_supported_critique_line(&low) {
         return true;
     }
 

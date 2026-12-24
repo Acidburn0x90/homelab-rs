@@ -183,6 +183,116 @@ pub(crate) fn is_critic_error_or_skip(c: &CritiqueReport) -> bool {
         || c.summary.starts_with("Unparseable critique response")
 }
 
+/// Filters self-contradictory critic "defects" whose own explanation explicitly
+/// declares the claim supported/verified, while preserving every genuine
+/// unsupported/contradicted/fabricated claim.
+pub(crate) fn is_self_contradictory_supported_critique_line(low: &str) -> bool {
+    const SUPPORTED_DECLS: &[&str] = &[
+        "is supported by",
+        "are supported by",
+        "fully supported",
+        "well supported",
+        "properly supported",
+        "supported by source",
+        "supported by excerpt",
+        "supported by [",
+        "is corroborated",
+        "corroborated by",
+        "is verified",
+        "verified by",
+        "confirmed by",
+        "is confirmed",
+        "matches source",
+        "match source",
+        "matches excerpt",
+        "match excerpt",
+        "matches the source",
+        "matches the excerpt",
+        "matches [",
+        "is consistent with",
+        "consistent with",
+        "remains consistent",
+        "correctly reflects",
+        "correctly states",
+        "correctly cites",
+        "correctly reports",
+        "accurately reflects",
+        "accurately states",
+        "accurately cites",
+        "accurately reports",
+        "aligns with",
+        "aligned with",
+    ];
+    const REAL_DEFECT_MARKERS: &[&str] = &[
+        "not consistent",
+        "inconsistent",
+        "does not match",
+        "doesn't match",
+        "do not match",
+        "don't match",
+        "not supported",
+        "unsupported",
+        "not backed",
+        "not corroborated",
+        "not verified",
+        "unverified",
+        "unsubstantiated",
+        "not reflected",
+        "not mentioned",
+        "not found in",
+        "not present in",
+        "not stated",
+        "not cited",
+        "not align",
+        "misaligned",
+        "fails to match",
+        "failed to",
+        "incorrectly",
+        "inaccurate",
+        "inaccurately",
+        "contradict",
+        "mismatch",
+        "discrepanc",
+        "conflict",
+        "fabricat",
+        "hallucinat",
+        "unfounded",
+        "misattribut",
+        "overstat",
+        "understat",
+        "exaggerat",
+        "inflated",
+        "erroneous",
+        "wrong",
+        "false",
+        "missing",
+        "omits",
+        "omitted",
+        "lacks",
+        "lacking",
+        "without evidence",
+        "without citation",
+        "no source",
+        "no evidence",
+        "no support",
+        "weak source",
+        "secondary-only",
+        "caveat",
+        "error",
+        "flaw",
+        "typo",
+        "rescale",
+        "off by",
+        "appears in no excerpt",
+        "not in any excerpt",
+        "not in excerpt",
+    ];
+    if REAL_DEFECT_MARKERS.iter().any(|m| low.contains(m)) {
+        return false;
+    }
+    SUPPORTED_DECLS.iter().any(|m| low.contains(m))
+}
+
 pub(crate) fn genuine_defect_count(c: &CritiqueReport) -> usize {
     c.issues
         .iter()
@@ -404,7 +514,7 @@ pub(crate) fn combine_critique_reports(
     {
         for iss in &rep.issues {
             let norm = iss.trim().to_ascii_lowercase();
-            if !norm.is_empty() && seen_norm.insert(norm) {
+            if !norm.is_empty() && !is_non_defect_critique_line(iss) && seen_norm.insert(norm) {
                 issues.push(iss.clone());
                 if issues.len() >= 8 {
                     break 'outer;

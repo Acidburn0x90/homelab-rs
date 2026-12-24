@@ -2916,3 +2916,348 @@ fn test_w3b_vault_readers_reject_adversarial_private_frontmatter() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_w3b_off_topic_web_dev_source_filter() {
+    let cand = |title: &str, url: &str, provider: Option<&str>| SearchCandidate {
+        canonical_url: url.to_string(),
+        title: title.to_string(),
+        snippet: "CanvasRenderingContext2D.arc() HTML CSS code splitting".to_string(),
+        provider: provider.map(str::to_string),
+        citation_count: Some(0),
+        hn_points: Some(0),
+        corroboration_count: 0,
+        doi: None,
+        publication_year: None,
+    };
+    let mdn = cand(
+        "CanvasRenderingContext2D: arc() method - MDN",
+        "https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/arc",
+        None,
+    );
+    assert!(crate::source_filter::is_off_topic_web_dev_candidate(
+        "Dell PowerEdge R740 OpenZFS ARC/L2ARC",
+        "systems-and-hardware",
+        &mdn
+    ));
+    assert!(crate::source_filter::is_off_topic_web_dev_candidate(
+        "multilevel splitting stiff SDEs",
+        "math-and-simulations",
+        &mdn
+    ));
+    let html_doc = cand(
+        "Dynamic imports and code splitting",
+        "https://javascript.info/modules-dynamic-imports",
+        None,
+    );
+    assert!(crate::source_filter::is_off_topic_web_dev_candidate(
+        "multilevel splitting stiff SDEs",
+        "math-and-simulations",
+        &html_doc
+    ));
+    assert!(!crate::source_filter::is_off_topic_web_dev_candidate(
+        "HTML canvas arc() and code splitting with Webpack",
+        "systems-and-hardware",
+        &mdn
+    ));
+    let academic = cand(
+        "ARC cache policy analysis",
+        "https://arxiv.org/abs/2601.00001",
+        Some("openalex"),
+    );
+    assert!(!crate::source_filter::is_off_topic_web_dev_candidate(
+        "Dell PowerEdge R740 OpenZFS ARC/L2ARC",
+        "systems-and-hardware",
+        &academic
+    ));
+}
+
+#[test]
+fn test_w3b_retry_after_http_date_and_self_contradictory_critic_filter() {
+    assert_eq!(
+        crate::http_retry::parse_retry_after_ms(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+        Some(0)
+    );
+    assert_eq!(
+        crate::http_retry::parse_retry_after_ms(Some("2")),
+        Some(2000)
+    );
+    assert_eq!(
+        crate::http_retry::parse_retry_after_ms(Some("120")),
+        Some(2000)
+    );
+    assert_eq!(crate::http_retry::parse_retry_after_ms(Some("bogus")), None);
+
+    let raw = json!({
+        "passed": false,
+        "issues": [
+            "Claim [1] is supported by source [2] and verified.",
+            "Claim [2] is consistent with source [1].",
+            "Claim [1] fabricates 97.4% accuracy not present in any excerpt.",
+            "Claim [2] is not supported by source [1]."
+        ],
+        "summary": "Mixed findings."
+    })
+    .to_string();
+    let parsed = parse_critique_response_with_draft(&raw, None);
+    assert!(!parsed.passed);
+    assert_eq!(parsed.issues.len(), 2, "issues: {:?}", parsed.issues);
+    assert!(parsed.issues.iter().any(|s| s.contains("fabricates 97.4%")));
+    assert!(parsed.issues.iter().any(|s| s.contains("not supported")));
+    assert!(
+        !parsed
+            .issues
+            .iter()
+            .any(|s| s.contains("is supported by") || s.contains("is consistent with"))
+    );
+
+    let chap = vec![CritiqueReport {
+        passed: false,
+        issues: vec!["Claim [1] is supported by source [2].".into()],
+        summary: "self contradictory".into(),
+    }];
+    let sum = CritiqueReport {
+        passed: true,
+        issues: Vec::new(),
+        summary: "ok".into(),
+    };
+    let combined = crate::critique::combine_critique_reports(&chap, &sum);
+    assert!(combined.issues.is_empty());
+}
+
+#[test]
+fn test_w3b_repair_table_row_validation_edges() {
+    use crate::repair::{has_malformed_or_oversized_table, repair_preserves_table_rows};
+    let valid = "| Metric | Value | Source |\n|---|---|---|\n| Latency | 10 ms | [1] |\n";
+    assert!(!has_malformed_or_oversized_table(valid));
+    assert!(repair_preserves_table_rows(valid, valid));
+    let missing_pipe = "| Metric | Value | Source |\n|---|---|---|\n| Latency | 10 ms | [1]\n";
+    assert!(has_malformed_or_oversized_table(missing_pipe));
+    assert!(!repair_preserves_table_rows(valid, missing_pipe));
+    let mismatched = "| Metric | Value | Source |\n|---|---|---|\n| Latency | 10 ms |\n";
+    assert!(has_malformed_or_oversized_table(mismatched));
+    let mut oversized = String::from("| Metric | Value | Source |\n|---|---|---|\n");
+    for i in 0..9 {
+        oversized.push_str(&format!("| Trap {i} | {i} ms | [1] |\n"));
+    }
+    assert!(has_malformed_or_oversized_table(&oversized));
+    assert!(!repair_preserves_table_rows(
+        valid,
+        "Plain prose replacing the table."
+    ));
+}
+
+#[tokio::test]
+async fn test_w3b_persistent_429_bounded_attempts_and_table_repair_no_clobber() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let valid_table = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cl = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            hits_cl.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut s).await;
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let client = build_http_client();
+    let out = crate::http_retry::send_get_capped_with_retry(
+        "openalex",
+        Duration::from_millis(200),
+        1024,
+        || {
+            client
+                .get(format!("http://{addr}/works"))
+                .timeout(Duration::from_millis(200))
+        },
+    )
+    .await;
+    assert!(out.is_none());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "429 retries must be bounded to MAX_GET_ATTEMPTS=3"
+    );
+    server.abort();
+
+    let repair_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raddr = repair_listener.local_addr().unwrap();
+    let rbase = format!("http://{raddr}");
+    let valid_cl = valid_table.clone();
+    let rserver = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = repair_listener.accept().await else {
+                break;
+            };
+            let valid_cl = valid_cl.clone();
+            tokio::spawn(async move {
+                let Some((_m, _t, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let sys = req
+                    .pointer("/messages/0/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = if sys == SYSTEM_PROMPT_BLIND_CRITIC {
+                    json!({
+                        "passed": false,
+                        "issues": ["Claim [1] fabricates 999 ms speedup."],
+                        "summary": "1 defect"
+                    })
+                    .to_string()
+                } else if valid_cl.load(Ordering::SeqCst) {
+                    "| Metric | Value | Source |\n|---|---|---|\n| Repaired | 20 ms | [1] |\n"
+                        .to_string()
+                } else {
+                    "| Metric | Value | Source |\n|---|---|---|\n| Broken | 999 ms\n".to_string()
+                };
+                let resp = json!({"choices":[{"message":{"content":content}}]}).to_string();
+                write_http_response(&mut s, "application/json", &resp).await;
+            });
+        }
+    });
+    let vault = temp_vault_dir("w3b_table_repair_restore");
+    let cfg = Config {
+        fast_llm_url: format!("{rbase}/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{rbase}/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        critic_model: "mock-primary".into(),
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("status.json"),
+        history_path: vault.join("history.json"),
+        searxng_url: rbase.clone(),
+        offline_wiki_url: rbase.clone(),
+        wiki_api_url: format!("{rbase}/api"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 1,
+        repair_concurrency: 1,
+    };
+    let src = Source {
+        index: 1,
+        title: "Alpha".into(),
+        url: "https://arxiv.org/abs/2601.00001".into(),
+        snippet: "10 ms".into(),
+        excerpt: "Alpha latency is 10 ms.".into(),
+    };
+    let chapter_sources = vec![vec![src.clone()]];
+    let original =
+        "| Metric | Value | Source |\n|---|---|---|\n| Latency | 10 ms | [1] |\n".to_string();
+    let mut exec_summary = original.clone();
+    let mut chapters_md = vec![("Alpha".to_string(), original.clone())];
+    let report = CritiqueReport {
+        passed: false,
+        issues: vec!["Claim [1] fabricates 999 ms speedup.".into()],
+        summary: "1 defect".into(),
+    };
+    let bundle = crate::critique::DeepCritiqueBundle {
+        chapter_reports: vec![report.clone()],
+        summary_report: report.clone(),
+        combined: report,
+    };
+    let all_sources = [src.clone()];
+    let (final_rep, repaired) = crate::repair::run_bounded_repair_loop(
+        &client,
+        &cfg,
+        "Alpha",
+        &mut exec_summary,
+        &mut chapters_md,
+        &chapter_sources,
+        &all_sources,
+        bundle,
+    )
+    .await;
+    assert!(
+        !repaired,
+        "malformed-table repair must not count as repaired"
+    );
+    assert_eq!(exec_summary, original);
+    assert_eq!(chapters_md[0].1, original);
+    assert_eq!(final_rep.issues.len(), 1);
+
+    // Second phase: a valid repaired table that does not reduce defects must roll back.
+    valid_table.store(true, Ordering::SeqCst);
+    let report2 = CritiqueReport {
+        passed: false,
+        issues: vec!["Claim [1] fabricates 999 ms speedup.".into()],
+        summary: "1 defect".into(),
+    };
+    let bundle2 = crate::critique::DeepCritiqueBundle {
+        chapter_reports: vec![report2.clone()],
+        summary_report: report2.clone(),
+        combined: report2,
+    };
+    let (final_rep2, repaired2) = crate::repair::run_bounded_repair_loop(
+        &client,
+        &cfg,
+        "Alpha",
+        &mut exec_summary,
+        &mut chapters_md,
+        &chapter_sources,
+        &all_sources,
+        bundle2,
+    )
+    .await;
+    rserver.abort();
+    let _ = fs::remove_dir_all(&vault);
+    assert!(
+        !repaired2,
+        "repair without defect-count improvement must roll back"
+    );
+    assert_eq!(exec_summary, original);
+    assert_eq!(chapters_md[0].1, original);
+    assert_eq!(final_rep2.issues.len(), 1);
+}
+
+#[tokio::test]
+async fn test_w3b_openalex_crossref_polite_user_agent_and_mailto() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reqs = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let reqs = reqs.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                reqs.lock().unwrap().push(text);
+                write_http_response(&mut s, "application/json", "{}").await;
+            });
+        }
+    });
+    let client = build_http_client();
+    let mut cfg =
+        federated::FederatedConfig::from_sources(Path::new("/tmp"), |_| None, "http://127.0.0.1:1");
+    cfg.openalex_base_url = format!("http://{addr}/works");
+    cfg.crossref_base_url = format!("http://{addr}/crossref");
+    cfg.openalex_mailto = Some("research@example.org".into());
+    cfg.timeout = Duration::from_secs(2);
+    let _ = federated::openalex_search(&client, &cfg, "zfs arc").await;
+    let _ = federated::crossref_search(&client, &cfg, "zfs arc").await;
+    server.abort();
+    let reqs = requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs {
+        let low = req.to_ascii_lowercase();
+        assert!(low.contains("user-agent: research-rs/0.1 (mailto:research@example.org)"));
+        assert!(low.contains("mailto=research%40example.org"));
+    }
+}

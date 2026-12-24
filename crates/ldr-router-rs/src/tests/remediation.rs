@@ -818,3 +818,245 @@ This paper provides a brief summary and table of contents to classify token keyw
         reqs[0]
     );
 }
+
+#[tokio::test]
+async fn test_w3b_busy_single_slot_skips_flaky_models_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let probes = Arc::new(AtomicUsize::new(0));
+    let chats = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let p_cl = probes.clone();
+    let c_cl_models = chats.clone();
+    let st_cl = started.clone();
+    let c_cl_chat = chats.clone();
+    let upstream = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let p_cl = p_cl.clone();
+                let c_cl = c_cl_models.clone();
+                async move {
+                    p_cl.fetch_add(1, Ordering::SeqCst);
+                    if c_cl.load(Ordering::SeqCst) == 0 {
+                        (StatusCode::OK, r#"{"object":"list","data":[]}"#)
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, "busy")
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let c_cl = c_cl_chat.clone();
+                let st_cl = st_cl.clone();
+                async move {
+                    let n = c_cl.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        st_cl.notify_one();
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                    )
+                }
+            }),
+        );
+    let l_p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_p = l_p.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_p, upstream).await;
+    });
+    let backend = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: format!("http://127.0.0.1:{port_p}/v1"),
+        model: "mistral".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(1))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let state = AppState {
+        backends: vec![backend],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("w3b-busy-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{p_rt}/v1/chat/completions");
+    let body =
+        json!({"model":"mistral","stream":false,"messages":[{"role":"user","content":"hi"}]});
+    let c1 = client.clone();
+    let u1 = url.clone();
+    let b1 = body.clone();
+    let first = tokio::spawn(async move {
+        c1.post(u1)
+            .bearer_auth("w3b-busy-key")
+            .json(&b1)
+            .send()
+            .await
+    });
+    started.notified().await;
+    let second = client
+        .post(&url)
+        .bearer_auth("w3b-busy-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.status(), StatusCode::OK, "first failed");
+    assert_eq!(second.status(), StatusCode::OK, "second failed");
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "busy backend must not be probed again"
+    );
+    assert_eq!(chats.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_w3b_queued_waiter_proceeds_after_sibling_transient_503() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let chats = Arc::new(AtomicUsize::new(0));
+    let c_cl = chats.clone();
+    let upstream = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { (StatusCode::OK, r#"{"object":"list","data":[]}"#) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let c_cl = c_cl.clone();
+                async move {
+                    let n = c_cl.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(header::CONTENT_TYPE, "text/plain")],
+                            "backpressure",
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                        )
+                    }
+                }
+            }),
+        );
+    let l_p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_p = l_p.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_p, upstream).await;
+    });
+    let backend = Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: format!("http://127.0.0.1:{port_p}/v1"),
+        model: "mistral".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: Some(Arc::new(Semaphore::new(1))),
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let state = AppState {
+        backends: vec![backend],
+        client: reqwest::Client::new(),
+        activity: ActivityTracker::new(),
+        cookies_dir: "/tmp".to_string(),
+        searxng_url: "http://127.0.0.1:1".to_string(),
+        searxng_sem: Arc::new(Semaphore::new(1)),
+        searxng_stats: Arc::new(Mutex::new(SearxngStats::default())),
+        searxng_cache: Arc::new(Mutex::new(HashMap::new())),
+        router_api_key: Arc::new(RwLock::new("w3b-queue-key".to_string())),
+        allow_unauth: false,
+    };
+    let l_rt = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_rt = l_rt.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rt, router_app(state)).await;
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{p_rt}/v1/chat/completions");
+    let body =
+        json!({"model":"mistral","stream":false,"messages":[{"role":"user","content":"hi"}]});
+    let c1 = client.clone();
+    let u1 = url.clone();
+    let b1 = body.clone();
+    let first = tokio::spawn(async move {
+        c1.post(u1)
+            .bearer_auth("w3b-queue-key")
+            .json(&b1)
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let second = client
+        .post(&url)
+        .bearer_auth("w3b-queue-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        second.status(),
+        StatusCode::OK,
+        "queued waiter must proceed after transient 5xx"
+    );
+    assert_eq!(chats.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_w3b_tripped_since_keeps_hard_and_transient_semantics() {
+    let make = || Backend {
+        name: "mainpc-mistral5".to_string(),
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "mistral".to_string(),
+        api_key: String::new(),
+        timeout_s: 5,
+        cooldown_s: 30.0,
+        circuit_open_threshold: 3,
+        max_retries: 0,
+        semaphore: None,
+        health: Arc::new(Mutex::new(BackendHealth::default())),
+    };
+    let now = Instant::now();
+    for (status, must_trip) in [
+        (Some(401), true),
+        (Some(402), true),
+        (Some(429), true),
+        (Some(503), false),
+    ] {
+        let b = make();
+        b.mark_failure_capped("err", status, now, Some(30.0));
+        assert_eq!(
+            b.tripped_since(now, false, 0),
+            must_trip,
+            "queued waiter tripped_since status={status:?}"
+        );
+    }
+}

@@ -1966,7 +1966,11 @@ async fn handle_chat_completions(
             errs.push(format!("{}: {reason}", b.name));
             continue;
         }
-        if !probe_local_backend(&state.client, b).await {
+        let backend_busy = b
+            .semaphore
+            .as_ref()
+            .is_some_and(|sem| sem.available_permits() == 0);
+        if !backend_busy && !probe_local_backend(&state.client, b).await {
             let probe_cap = single_pinned_candidate.then_some(SINGLE_PINNED_PROBE_MAX_COOLDOWN_S);
             b.mark_failure_capped("probe failed", None, Instant::now(), probe_cap);
             errs.push(format!("{}: probe failed", b.name));

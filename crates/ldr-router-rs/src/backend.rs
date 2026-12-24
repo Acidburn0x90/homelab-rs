@@ -68,10 +68,18 @@ impl Backend {
     }
 
     pub(crate) fn tripped_since(&self, now: Instant, recovery: bool, pre_failures: u32) -> bool {
-        !self.is_available(now)
-            && (!recovery
-                || self.is_hard_blocked()
-                || lock_unpoisoned(&self.health).consecutive_failures != pre_failures)
+        if self.is_available(now) {
+            return false;
+        }
+        let hard_blocked = self.is_hard_blocked();
+        let h = lock_unpoisoned(&self.health);
+        if recovery {
+            hard_blocked || h.consecutive_failures != pre_failures
+        } else {
+            // Queued waiters skip only on hard auth/billing/429 trips; transient
+            // 5xx/stream/probe failures must not reject already-queued requests.
+            hard_blocked || matches!(h.last_status, Some(402 | 429))
+        }
     }
 
     pub(crate) fn mark_failure(&self, err: &str, status: Option<u16>, now: Instant) {

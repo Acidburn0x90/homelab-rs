@@ -13,7 +13,8 @@ use federated::{
 };
 use repair::{
     EXEC_SUMMARY_MAX_TOKENS_DIRECT, EXEC_SUMMARY_MAX_TOKENS_REASONING, clean_exec_summary_output,
-    extract_first_sentence_boundary_safe, format_primary_paper_anchor, run_bounded_repair_loop,
+    extract_first_sentence_boundary_safe, format_primary_paper_anchor,
+    format_primary_paper_anchor_with_excerpt, run_bounded_repair_loop,
     truncate_summary_boundary_safe,
 };
 
@@ -489,6 +490,7 @@ fn build_history_entry(
         "duration_s": duration_s,
         "note_path": note_path,
         "finished_at": finished_at,
+        "ts": finished_at,
     })
 }
 
@@ -577,6 +579,17 @@ struct BriefOutput {
     retrieval_stats: Option<RetrievalStats>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PhaseTimingsMs {
+    outline_ms: u64,
+    search_fetch_extract_ms: u64,
+    chapter_synth_ms: u64,
+    exec_summary_ms: u64,
+    critique_ms: u64,
+    repair_ms: u64,
+    novelty_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct DeepOutput {
     tier: u8,
@@ -591,6 +604,8 @@ struct DeepOutput {
     critique: Option<CritiqueReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     novelty: Option<NoveltyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase_timings_ms: Option<PhaseTimingsMs>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1607,7 +1622,9 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
     let has_topic_entities = !topic_entity_tokens(topic).is_empty();
     let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(remaining_candidates.len());
     for (rank, cand) in remaining_candidates {
-        if source_filter::is_off_topic_web_dev_candidate(topic, domain, &cand) {
+        if source_filter::is_off_topic_web_dev_candidate(topic, domain, &cand)
+            || source_filter::is_acronym_collision_candidate(topic, &cand)
+        {
             continue;
         }
         let (entity_hits, total_score) =
@@ -2206,6 +2223,11 @@ pub(crate) async fn fetch_page_excerpt_with_policy(
             html_to_clean_text(&body, MAX_PAGE_CHARS)
         };
         if !clean.is_empty() {
+            if source_filter::is_redirect_or_stub_excerpt(&clean)
+                && cand.snippet.trim().chars().count() > clean.trim().chars().count()
+            {
+                return cand.snippet.clone();
+            }
             return clean;
         }
     }
@@ -4436,6 +4458,8 @@ async fn run_deep(
     );
 
     // 1. Plan sections on fast LLM (RTX 2060) so outline never queues behind 4060 Ti.
+    let mut timings = PhaseTimingsMs::default();
+    let t_outline = Instant::now();
     let outline_prompt = format!(
         "Return a JSON array of exactly {target_sections} concise chapter titles for a deep technical literature dossier on: {topic}. Output JSON only."
     );
@@ -4450,6 +4474,7 @@ async fn run_deep(
     .ok()
     .map(|raw| parse_string_list(&raw, target_sections))
     .unwrap_or_default();
+    timings.outline_ms = t_outline.elapsed().as_millis() as u64;
 
     let sections = if planned_sections.is_empty() {
         fallback_sections(topic, target_sections)
@@ -4575,10 +4600,17 @@ async fn run_deep(
     });
 
     // 3. Synthesize each chapter on primary LLM (RTX 4060 Ti) as soon as its evidence arrives.
+    let t_fetch_wait = Instant::now();
+    let has_explicit_arxiv = !arxiv::extract_explicit_arxiv_ids_from_text(topic).is_empty();
     let mut all_sources: Vec<Source> = Vec::new();
     let mut chapter_sources: Vec<Vec<Source>> = Vec::with_capacity(total_sections);
     let mut chapters_md = Vec::with_capacity(total_sections);
-    while let Some((sec_i, section_title, sec_sources, evidence)) = rx.recv().await {
+    let mut first_recv_wait_done = false;
+    while let Some((sec_i, section_title, mut sec_sources, evidence)) = rx.recv().await {
+        if !first_recv_wait_done {
+            timings.search_fetch_extract_ms = t_fetch_wait.elapsed().as_millis() as u64;
+            first_recv_wait_done = true;
+        }
         let sec_num = sec_i + 1;
         synth_started.store(true, Ordering::Release);
         all_sources.extend(sec_sources.iter().cloned());
@@ -4594,6 +4626,18 @@ async fn run_deep(
             all_sources.len(),
             started_at,
         );
+        let mut primary_header = String::new();
+        if sec_i > 0
+            && !sec_sources.iter().any(|s| s.index == 1)
+            && let Some(s1) = all_sources.iter().find(|s| s.index == 1).cloned()
+        {
+            if has_explicit_arxiv || is_arxiv_url(&s1.url) {
+                primary_header = format!("{}\n", format_primary_paper_anchor_with_excerpt(&s1, 1800));
+                sec_sources.insert(0, s1);
+            } else {
+                primary_header = format!("{}\n", format_primary_paper_anchor(&s1));
+            }
+        }
         let valid_ids: String = if sec_sources.is_empty() {
             "none".to_string()
         } else {
@@ -4603,25 +4647,17 @@ async fn run_deep(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let primary_header = if sec_i > 0 && !sec_sources.iter().any(|s| s.index == 1) {
-            all_sources
-                .iter()
-                .find(|s| s.index == 1)
-                .map(|s1| format!("{}\n", format_primary_paper_anchor(s1)))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
         let chap_prompt = format!(
-            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n{primary_header}\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact Available citations above ({valid_ids}). When Primary paper [1] is listed above, treat it as the dossier's anchor identity (never deny [1] exists or conflate adjacent papers with [1]). Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]; keep external literature findings cleanly separated from local-stack application."
+            "[Ch {sec_num}/{total_sections}] {section_title}\nTopic: {topic}\nAvailable citations: {valid_ids}\n{primary_header}\nCompressed Evidence:\n{evidence}\n\nWrite a clear, thorough technical chapter (150-300 words) citing claims inline using the exact Available citations above ({valid_ids}). Preserve exact metric scopes (e.g., factorization time vs total runtime) and inequality/approximation qualifiers (>=, ≳, <=, ~, approx.) verbatim from the excerpts and chapters—never drop bound symbols or broaden a partial timing into total runtime. When Primary paper [1] is listed above, treat it as the dossier's anchor identity—never claim [1] lacks evidence or excerpts when [1]'s excerpt is provided above, and never conflate adjacent papers with [1]. Never infer empirical outcomes or results from a paper's title when its excerpt only describes experimental setup or methods; state what the excerpt actually reports. Never attach external [n] citations to user-prompt local tool or architecture names (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally present in source [n]; keep external literature findings cleanly separated from local-stack application."
         );
+        let t_ch = Instant::now();
         let first_try = call_primary_llm(
             client,
             cfg,
             SYSTEM_PROMPT_SYNTHESIS_ANALYST,
             &chap_prompt,
             512,
-            2048,
+            1400,
         )
         .await;
         let raw_chapter_body = match first_try {
@@ -4634,7 +4670,7 @@ async fn run_deep(
                     SYSTEM_PROMPT_SYNTHESIS_ANALYST,
                     &chap_prompt,
                     0,
-                    2048,
+                    1400,
                 )
                 .await
                 {
@@ -4644,6 +4680,7 @@ async fn run_deep(
                 }
             }
         };
+        timings.chapter_synth_ms += t_ch.elapsed().as_millis() as u64;
         let chapter_body = strip_leading_duplicate_heading(&raw_chapter_body, &section_title);
         chapter_sources.push(sec_sources);
         chapters_md.push((section_title, chapter_body));
@@ -4693,8 +4730,9 @@ async fn run_deep(
 
     let short_topic = short_topic_label(topic);
     let exec_prompt = format!(
-        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n] without repeating the `## Executive Summary` heading. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms), and never attach external [n] citations to local prompt identifiers (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally in source [n]. Follow the prose summary with a concise, complete, untruncated `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`, at most 8 rows focused strictly on the primary target system and direct baselines) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
+        "[Exec Summary] {short_topic}\nTopic: {topic}\n\nChapters:\n{valid_chapters_for_exec}\n\nWrite a sharp Executive Summary (80-140 words) highlighting key conclusions, trade-offs, and citations [n] without repeating the `## Executive Summary` heading. Preserve all exact numbers and units verbatim from the chapters without silent rescaling (e.g., never rewrite 19,895 ms as 19.9 ms), preserve exact metric scopes (e.g., factorization time vs total runtime) and inequality/approximation qualifiers (>=, ≳, <=, ~, approx.) verbatim from the excerpts and chapters—never drop bound symbols or broaden a partial timing into total runtime, never infer empirical outcomes from a title when the excerpt only describes experimental setup, never claim [1] lacks evidence if a chapter provides [1]'s results, and never attach external [n] citations to local prompt identifiers (e.g., research-rs, prove-it, coord.db, Depth-2, Block-H64) unless literally in source [n]. Follow the prose summary with a concise, complete, untruncated `### Actionable Parameters & Benchmarks` Markdown table (`| Parameter / Lever | Value / Range | Condition | Verdict | Source |`, at most 8 rows focused strictly on the primary target system and direct baselines) whenever concrete numbers, flags, or benchmarks exist in the chapters (omit or state none if no quantitative benchmarks exist — never fabricate)."
     );
+    let t_exec = Instant::now();
     let exec_first = call_primary_llm(
         client,
         cfg,
@@ -4721,6 +4759,7 @@ async fn run_deep(
             Err(err) => format!("Final synthesis failed: {err}"),
         },
     };
+    timings.exec_summary_ms = t_exec.elapsed().as_millis() as u64;
     let mut exec_summary = clean_exec_summary_output(&raw_exec_summary, topic);
 
     let mut core_sections =
@@ -4765,6 +4804,7 @@ async fn run_deep(
             unique_urls,
             started_at,
         );
+        let t_crit = Instant::now();
         let bundle = run_deep_symmetric_critique(
             client,
             cfg,
@@ -4775,6 +4815,7 @@ async fn run_deep(
             &all_sources,
         )
         .await;
+        timings.critique_ms = t_crit.elapsed().as_millis() as u64;
         if !bundle.combined.passed
             && !bundle.combined.issues.is_empty()
             && !critique::is_critic_error_or_skip(&bundle.combined)
@@ -4791,6 +4832,7 @@ async fn run_deep(
                 unique_urls,
                 started_at,
             );
+            let t_rep = Instant::now();
             let (final_report, any_repaired) = run_bounded_repair_loop(
                 client,
                 cfg,
@@ -4802,6 +4844,7 @@ async fn run_deep(
                 bundle,
             )
             .await;
+            timings.repair_ms = t_rep.elapsed().as_millis() as u64;
             if any_repaired {
                 let joined_chapters = chapters_md
                     .iter()
@@ -4840,7 +4883,10 @@ async fn run_deep(
             unique_urls,
             started_at,
         );
-        run_novelty_diff(client, cfg, topic, &core_sections, Some(&note_path)).await
+        let t_nov = Instant::now();
+        let nov_res = run_novelty_diff(client, cfg, topic, &core_sections, Some(&note_path)).await;
+        timings.novelty_ms = t_nov.elapsed().as_millis() as u64;
+        nov_res
     } else {
         None
     };
@@ -4973,22 +5019,33 @@ async fn run_deep(
         unique_urls,
         started_at,
     );
-    append_deep_history(
-        &cfg.history_path,
-        &build_history_entry(
-            &job_id,
-            label,
-            source,
-            topic,
-            domain,
-            &quality.status,
-            quality.confidence,
-            unique_urls,
-            start.elapsed().as_secs_f64(),
-            &note_path.display().to_string(),
-            current_unix_ts(),
-        ),
+    let mut hist_entry = build_history_entry(
+        &job_id,
+        label,
+        source,
+        topic,
+        domain,
+        &quality.status,
+        quality.confidence,
+        unique_urls,
+        start.elapsed().as_secs_f64(),
+        &note_path.display().to_string(),
+        current_unix_ts(),
     );
+    if let (Some(obj), Ok(tval)) = (hist_entry.as_object_mut(), serde_json::to_value(&timings)) {
+        obj.insert("phase_timings_ms".to_string(), tval);
+    }
+    eprintln!(
+        "[research-rs] timings_ms: outline={} fetch={} synth={} exec={} critique={} repair={} novelty={}",
+        timings.outline_ms,
+        timings.search_fetch_extract_ms,
+        timings.chapter_synth_ms,
+        timings.exec_summary_ms,
+        timings.critique_ms,
+        timings.repair_ms,
+        timings.novelty_ms,
+    );
+    append_deep_history(&cfg.history_path, &hist_entry);
 
     Ok(DeepOutput {
         tier: 2,
@@ -5001,6 +5058,7 @@ async fn run_deep(
         quality,
         critique,
         novelty,
+        phase_timings_ms: Some(timings),
     })
 }
 

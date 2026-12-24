@@ -361,34 +361,48 @@ pub(crate) async fn fetch_seeded_arxiv_candidates(
     if ids.is_empty() || !cfg.enabled {
         return Vec::new();
     }
-    let Ok(mut url) = Url::parse(&cfg.arxiv_base_url) else {
-        return Vec::new();
-    };
-    {
-        let mut qp = url.query_pairs_mut();
-        qp.append_pair("id_list", &ids.join(","))
-            .append_pair("max_results", &ids.len().to_string());
+    let mut parsed: Vec<SearchCandidate> = Vec::new();
+    if let Ok(mut url) = Url::parse(&cfg.arxiv_base_url) {
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("id_list", &ids.join(","))
+                .append_pair("max_results", &ids.len().to_string());
+        }
+        if let Some(bytes) =
+            send_get_capped_with_retry("arxiv_seed", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+                client
+                    .get(url.clone())
+                    .header(
+                        reqwest::header::USER_AGENT,
+                        "research-rs/0.1 (academic-arxiv-seed)",
+                    )
+                    .timeout(cfg.timeout)
+            })
+            .await
+            && let Ok(xml) = String::from_utf8(bytes)
+        {
+            parsed = parse_arxiv_atom(&xml);
+            for c in &mut parsed {
+                c.provider = Some("arxiv".to_string());
+            }
+        }
     }
-    let Some(bytes) =
-        send_get_capped_with_retry("arxiv_seed", cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
-            client
-                .get(url.clone())
-                .header(
-                    reqwest::header::USER_AGENT,
-                    "research-rs/0.1 (academic-arxiv-seed)",
-                )
-                .timeout(cfg.timeout)
-        })
-        .await
-    else {
-        return Vec::new();
-    };
-    let Ok(xml) = String::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut parsed = parse_arxiv_atom(&xml);
-    for c in &mut parsed {
-        c.provider = Some("arxiv".to_string());
+    let mut present: HashSet<String> = parsed
+        .iter()
+        .filter_map(|c| extract_canonical_arxiv_id_from_url(&c.canonical_url))
+        .collect();
+    for raw_id in ids {
+        let canon_id = strip_arxiv_version(raw_id).to_ascii_lowercase();
+        if looks_like_arxiv_id(&canon_id) && present.insert(canon_id.clone()) {
+            parsed.push(SearchCandidate {
+                canonical_url: format!("https://arxiv.org/abs/{canon_id}"),
+                title: format!("arXiv:{canon_id}"),
+                snippet: String::new(),
+                provider: Some("arxiv".to_string()),
+                corroboration_count: 1,
+                ..Default::default()
+            });
+        }
     }
     parsed
 }

@@ -1,7 +1,8 @@
 use crate::critique::{
     DeepCritiqueBundle, bundle_unclamped_defect_count, collect_symmetric_sources,
     combine_critique_reports, critique_exec_summary, critique_single_chapter,
-    format_symmetric_source_excerpts, is_critic_error_or_skip, run_deep_symmetric_critique,
+    format_symmetric_source_excerpts, genuine_defect_count, is_critic_error_or_skip,
+    run_deep_symmetric_critique,
 };
 use crate::{
     Config, CritiqueReport, MAX_REPAIR_CONCURRENCY, Source, call_primary_llm,
@@ -91,6 +92,17 @@ pub(crate) fn extract_first_sentence_boundary_safe(cleaned: &str) -> &str {
         }
     }
     cleaned
+}
+
+pub(crate) fn format_primary_paper_anchor_with_excerpt(s1: &Source, max_chars: usize) -> String {
+    let header = format_primary_paper_anchor(s1);
+    let trimmed = s1.excerpt.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return header;
+    }
+    let bounded = truncate_chars(trimmed, max_chars);
+    let safe_excerpt = escape_untrusted_source_tags(bounded);
+    format!("{header}\n<untrusted_sources>\n[1] Excerpt: {safe_excerpt}\n</untrusted_sources>")
 }
 
 pub(crate) fn format_primary_paper_anchor(s1: &Source) -> String {
@@ -269,7 +281,7 @@ pub(crate) async fn repair_single_chapter(
         SYSTEM_PROMPT_CRITIC_REPAIR,
         repair_chap_prompt,
         256,
-        2048,
+        1200,
     )
     .await
     {
@@ -280,7 +292,7 @@ pub(crate) async fn repair_single_chapter(
             SYSTEM_PROMPT_CRITIC_REPAIR,
             repair_chap_prompt,
             0,
-            2048,
+            1200,
         )
         .await
         .ok(),
@@ -499,10 +511,11 @@ pub(crate) async fn run_bounded_repair_loop(
             break;
         }
         if bundle.chapter_reports.len() == chapters_md.len() && !all_sources.is_empty() {
+            let mut any_chapter_accepted = false;
             for &idx in &modified_chapters {
                 if let Some((section_title, chapter_body)) = chapters_md.get(idx) {
                     let own = chapter_sources.get(idx).map(Vec::as_slice).unwrap_or(&[]);
-                    bundle.chapter_reports[idx] = critique_single_chapter(
+                    let new_rep = critique_single_chapter(
                         client,
                         cfg,
                         topic,
@@ -514,13 +527,58 @@ pub(crate) async fn run_bounded_repair_loop(
                         all_sources,
                     )
                     .await;
+                    let old_d = genuine_defect_count(&prev_chapter_reports[idx]);
+                    let new_d = genuine_defect_count(&new_rep);
+                    let chap_improved = (new_rep.passed && !is_critic_error_or_skip(&new_rep))
+                        || (!is_critic_error_or_skip(&new_rep) && new_d < old_d);
+                    if chap_improved {
+                        bundle.chapter_reports[idx] = new_rep;
+                        any_chapter_accepted = true;
+                    } else {
+                        chapters_md[idx] = prev_chapters[idx].clone();
+                        bundle.chapter_reports[idx] = prev_chapter_reports[idx].clone();
+                    }
                 }
             }
-            bundle.summary_report =
-                critique_exec_summary(client, cfg, topic, exec_summary, chapters_md, all_sources)
-                    .await;
+            let exec_summary_changed = *exec_summary != prev_exec_summary;
+            let mut summary_accepted = false;
+            if exec_summary_changed || !prev_summary_report.passed {
+                let new_sum_rep = critique_exec_summary(
+                    client,
+                    cfg,
+                    topic,
+                    exec_summary,
+                    chapters_md,
+                    all_sources,
+                )
+                .await;
+                let old_sd = genuine_defect_count(&prev_summary_report);
+                let new_sd = genuine_defect_count(&new_sum_rep);
+                let sum_err = is_critic_error_or_skip(&new_sum_rep);
+                let sum_improved = (new_sum_rep.passed && !sum_err)
+                    || (!sum_err && new_sd < old_sd)
+                    || (any_chapter_accepted && !sum_err && new_sd <= old_sd);
+                if sum_improved {
+                    bundle.summary_report = new_sum_rep;
+                    summary_accepted =
+                        exec_summary_changed || new_sd < old_sd || bundle.summary_report.passed;
+                } else {
+                    *exec_summary = prev_exec_summary;
+                    bundle.summary_report = prev_summary_report;
+                }
+            }
+            if !any_chapter_accepted && !summary_accepted {
+                bundle.combined = prev_combined;
+                break;
+            }
             bundle.combined =
                 combine_critique_reports(&bundle.chapter_reports, &bundle.summary_report);
+            ever_repaired = true;
+            let new_defects = bundle_unclamped_defect_count(&bundle);
+            if bundle.combined.passed || new_defects == 0 {
+                break;
+            }
+            prev_defects = new_defects;
         } else {
             bundle = run_deep_symmetric_critique(
                 client,
@@ -532,22 +590,22 @@ pub(crate) async fn run_bounded_repair_loop(
                 all_sources,
             )
             .await;
+            let new_defects = bundle_unclamped_defect_count(&bundle);
+            let accepted = bundle.combined.passed || new_defects == 0 || new_defects < prev_defects;
+            if !accepted {
+                *exec_summary = prev_exec_summary;
+                chapters_md.clone_from_slice(&prev_chapters);
+                bundle.chapter_reports = prev_chapter_reports;
+                bundle.summary_report = prev_summary_report;
+                bundle.combined = prev_combined;
+                break;
+            }
+            ever_repaired = true;
+            if bundle.combined.passed || new_defects == 0 {
+                break;
+            }
+            prev_defects = new_defects;
         }
-        let new_defects = bundle_unclamped_defect_count(&bundle);
-        let accepted = bundle.combined.passed || new_defects == 0 || new_defects < prev_defects;
-        if !accepted {
-            *exec_summary = prev_exec_summary;
-            chapters_md.clone_from_slice(&prev_chapters);
-            bundle.chapter_reports = prev_chapter_reports;
-            bundle.summary_report = prev_summary_report;
-            bundle.combined = prev_combined;
-            break;
-        }
-        ever_repaired = true;
-        if bundle.combined.passed || new_defects == 0 {
-            break;
-        }
-        prev_defects = new_defects;
     }
 
     (bundle.combined, ever_repaired)

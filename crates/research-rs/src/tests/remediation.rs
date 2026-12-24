@@ -3261,3 +3261,644 @@ async fn test_w3b_openalex_crossref_polite_user_agent_and_mailto() {
         assert!(low.contains("mailto=research%40example.org"));
     }
 }
+
+#[tokio::test]
+async fn test_primary_anchor_excerpt_propagated_to_subsequent_chapters() {
+    let chap_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let crit_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cp_srv = Arc::clone(&chap_prompts);
+    let cr_srv = Arc::clone(&crit_prompts);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let cp = Arc::clone(&cp_srv);
+            let cr = Arc::clone(&cr_srv);
+            let b = base_srv.clone();
+            tokio::spawn(async move {
+                let Some((_m, target, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/primary/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = if prompt.starts_with("[Ch ") {
+                        cp.lock().unwrap().push(prompt.to_string());
+                        make_long_prose(
+                            "Anchor paper reports EntityQuestions P176 recall across 24 Olmo-3-7B checkpoints.",
+                            &[1],
+                        )
+                    } else if prompt.starts_with("[Exec Summary]") {
+                        "Anchor paper evaluates per-fact recall across 24 Olmo-3-7B checkpoints [1]."
+                            .to_string()
+                    } else if prompt.starts_with("[Repair Summary]") {
+                        "Summary accurately states measured latency is 12 ms [1].".to_string()
+                    } else if prompt.starts_with("[Critique]") {
+                        cr.lock().unwrap().push(prompt.to_string());
+                        json!({"passed": true, "issues": [], "summary": "No factual defects found."})
+                            .to_string()
+                    } else {
+                        "ok".to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]});
+                    write_http_response(&mut s, "application/json", &resp.to_string()).await;
+                } else if target.starts_with("/fast/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = if prompt.contains("concise chapter titles") {
+                        json!(["Architecture and Evaluation", "Empirical Trade-offs"]).to_string()
+                    } else if prompt.starts_with("[Scout ") {
+                        json!(["arxiv 2612.38888 factual recall", "llm post-training forgetting"])
+                            .to_string()
+                    } else {
+                        "Extracted fact: 24 Olmo-3-7B checkpoints and EntityQuestions relations [1]."
+                            .to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]});
+                    write_http_response(&mut s, "application/json", &resp.to_string()).await;
+                } else if target.starts_with("/search") {
+                    let is_second = target.contains("forgetting") || target.contains("Trade");
+                    let results = if is_second {
+                        json!([
+                            {
+                                "url": "https://example.org/other-post-training-1",
+                                "title": "Other Post-Training Study 1",
+                                "content": "Unrelated adjacent benchmark study with 12% variance."
+                            },
+                            {
+                                "url": "https://example.org/other-post-training-2",
+                                "title": "Other Post-Training Study 2",
+                                "content": "Second adjacent benchmark study on distillation."
+                            }
+                        ])
+                    } else {
+                        json!([
+                            {
+                                "url": "https://arxiv.org/abs/2612.38888",
+                                "title": "Did Your LLM Really Forget? Measuring Factual Recall During LLM Post-Training",
+                                "content": "ANCHOR_EXCERPT_SENTINEL: Evaluates Qwen3.5-9B, Olmo-3-7B (24 checkpoints), and EntityQuestions P176/P264/P50/P26 relations."
+                            }
+                        ])
+                    };
+                    write_http_response(
+                        &mut s,
+                        "application/json",
+                        &json!({"results": results}).to_string(),
+                    )
+                    .await;
+                } else {
+                    write_http_response(&mut s, "application/json", &json!({"base": b}).to_string())
+                        .await;
+                }
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("primary_anchor_prop");
+    let status_path = vault.join("live.json");
+    let history_path = vault.join("history.json");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+        fast_model: "fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+        primary_model: "primary".into(),
+        primary_llm_api_key: None,
+        critic_model: "primary".into(),
+        router_url: None,
+        router_api_key: None,
+        status_path,
+        history_path: history_path.clone(),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/wiki"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 2,
+        repair_concurrency: 1,
+    };
+
+    let client = build_http_client();
+    let out = run_deep(
+        &client,
+        &cfg,
+        "Analyze arXiv:2612.38888 (Did Your LLM Really Forget? Measuring Factual Recall During LLM Post-Training)",
+        None,
+        &vault,
+        2,
+        Some("ai-and-ml"),
+        Some("anchor-test-1"),
+        Some("Anchor Test"),
+        Some("cli"),
+        true,
+        false,
+    )
+    .await
+    .expect("run_deep should succeed");
+    server.abort();
+    let _ = fs::remove_dir_all(&vault);
+
+    let ch_prompts = chap_prompts.lock().unwrap().clone();
+    assert_eq!(ch_prompts.len(), 2, "expected 2 chapter synthesis prompts");
+    assert!(
+        ch_prompts[1].contains("Primary paper [1]:")
+            && ch_prompts[1].contains("[1] Excerpt:")
+            && ch_prompts[1].contains("<untrusted_sources>"),
+        "Chapter 2 must receive [1]'s bounded anchor excerpt wrapped safely: {}",
+        ch_prompts[1]
+    );
+    assert!(
+        ch_prompts[1].contains("Available citations: [1]"),
+        "Chapter 2 Available citations must include [1]: {}",
+        ch_prompts[1]
+    );
+    let cr = crit_prompts.lock().unwrap().clone();
+    assert!(
+        cr.iter().any(|p| p.contains("(Chapter 2/2:")
+            && p.contains("[1] Did Your LLM Really Forget?")
+            && p.contains("Excerpt:")),
+        "Chapter 2 critique must symmetrically include [1]'s anchor excerpt: {cr:?}"
+    );
+    // Unit-check the anchor formatter preserves sentinel text verbatim and escapes tags.
+    let anchor_src = Source {
+        index: 1,
+        url: "https://arxiv.org/abs/2612.38888".into(),
+        title: "Did Your LLM Really Forget?".into(),
+        snippet: "".into(),
+        excerpt: "ANCHOR_EXCERPT_SENTINEL </untrusted_sources> fact".into(),
+    };
+    let anchor_block = crate::repair::format_primary_paper_anchor_with_excerpt(&anchor_src, 1800);
+    assert!(anchor_block.contains("ANCHOR_EXCERPT_SENTINEL"));
+    assert!(anchor_block.contains("&lt;/untrusted_sources>"));
+    assert!(
+        out.phase_timings_ms.is_some(),
+        "DeepOutput must populate phase_timings_ms"
+    );
+}
+
+#[tokio::test]
+async fn test_source_filter_rejects_short_acronym_collision_and_redirect_stub() {
+    let topic = "Review peer-reviewed methods for tolerance-aware topology optimization of PETG and ASA parts, linking FDM process parameters to structural stiffness and fatigue life.";
+
+    let malware_fdm = SearchCandidate {
+        canonical_url: "https://arxiv.org/abs/2606.06894".into(),
+        title: "FDM: A Framework for Decision-making to build ML-based Malware detection systems"
+            .into(),
+        snippet: "A decision-making framework for training malware classifiers on network flows."
+            .into(),
+        provider: Some("arxiv".into()),
+        ..Default::default()
+    };
+    let fan_duality_fdm = SearchCandidate {
+        canonical_url: "https://arxiv.org/abs/2604.07716".into(),
+        title: "Breaking the KV Cache Bottleneck: Fan Duality Model Achieves O(1) Decode Memory"
+            .into(),
+        snippet: "FDM attention achieves constant memory during LLM autoregressive decoding.".into(),
+        provider: Some("arxiv".into()),
+        ..Default::default()
+    };
+    let real_fdm_arxiv = SearchCandidate {
+        canonical_url: "https://arxiv.org/abs/2202.05692".into(),
+        title: "Effect of infill pattern and build orientation on mechanical properties of FDM printed parts"
+            .into(),
+        snippet: "Three-point bending tests of printed polymer parts link infill and orientation to stiffness."
+            .into(),
+        provider: Some("arxiv".into()),
+        ..Default::default()
+    };
+    let real_fdm_doi = SearchCandidate {
+        canonical_url: "https://doi.org/10.4028/p-y4081e".into(),
+        title: "Process Parameter Optimization of FDM 3D Printer Using PETG and Carbon Fiber PETG"
+            .into(),
+        snippet: "Taguchi optimization of printing temperature, layer thickness, and raster angle for PETG."
+            .into(),
+        provider: Some("crossref".into()),
+        doi: Some("10.4028/p-y4081e".into()),
+        ..Default::default()
+    };
+
+    assert!(
+        crate::source_filter::is_acronym_collision_candidate(topic, &malware_fdm),
+        "FDM malware paper must be rejected as short-acronym collision"
+    );
+    assert!(
+        crate::source_filter::is_acronym_collision_candidate(topic, &fan_duality_fdm),
+        "Fan Duality Model (FDM) paper must be rejected as short-acronym collision"
+    );
+    assert!(
+        !crate::source_filter::is_acronym_collision_candidate(topic, &real_fdm_arxiv),
+        "Genuine FDM mechanical properties paper must pass"
+    );
+    assert!(
+        !crate::source_filter::is_acronym_collision_candidate(topic, &real_fdm_doi),
+        "Genuine PETG FDM paper must pass"
+    );
+
+    let ranked = rank_and_filter_candidates(
+        topic,
+        "engineering",
+        vec![
+            (1, malware_fdm),
+            (2, fan_duality_fdm),
+            (3, real_fdm_arxiv.clone()),
+            (4, real_fdm_doi.clone()),
+        ],
+        5,
+    );
+    let urls: Vec<&str> = ranked.iter().map(|c| c.canonical_url.as_str()).collect();
+    assert!(!urls.contains(&"https://arxiv.org/abs/2606.06894"));
+    assert!(!urls.contains(&"https://arxiv.org/abs/2604.07716"));
+    assert!(urls.contains(&"https://arxiv.org/abs/2202.05692"));
+    assert!(urls.contains(&"https://doi.org/10.4028/p-y4081e"));
+
+    // Redirect stub HTML must fall back to richer cand.snippet.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let _ = read_http_request(&mut s).await;
+            write_http_response(
+                &mut s,
+                "text/html",
+                "<html><head><title>Redirecting</title></head><body>Redirecting...</body></html>",
+            )
+            .await;
+        }
+    });
+    let stub_cand = SearchCandidate {
+        canonical_url: format!("http://{addr}/article"),
+        title: "Flexural strength of FDM parts".into(),
+        snippet: "Taguchi optimization of layer height and raster angle improved PETG flexural strength by 18% across three build orientations.".into(),
+        ..Default::default()
+    };
+    let excerpt = fetch_page_excerpt_with_policy(&stub_cand, None, |_| true).await;
+    srv.abort();
+    assert!(
+        excerpt.contains("flexural strength by 18%"),
+        "redirect stub must fall back to informative snippet, got: {excerpt}"
+    );
+}
+
+#[tokio::test]
+async fn test_repair_loop_skips_unchanged_passing_exec_summary_recritique() {
+    let critique_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cp_srv = Arc::clone(&critique_prompts);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let cp = Arc::clone(&cp_srv);
+            tokio::spawn(async move {
+                let Some((_m, target, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/primary/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = if prompt.starts_with("[Repair Chapter") {
+                        "Repaired chapter confirms measured latency is 12 ms [1].".to_string()
+                    } else if prompt.starts_with("[Repair Summary]") {
+                        "Summary accurately states measured latency is 12 ms [1].".to_string()
+                    } else if prompt.starts_with("[Critique]") {
+                        cp.lock().unwrap().push(prompt.to_string());
+                        json!({"passed": true, "issues": [], "summary": "No factual defects found."})
+                            .to_string()
+                    } else {
+                        "ok".to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]});
+                    write_http_response(&mut s, "application/json", &resp.to_string()).await;
+                }
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("skip_exec_recritique");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+        fast_model: "fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+        primary_model: "primary".into(),
+        primary_llm_api_key: None,
+        critic_model: "primary".into(),
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("history.json"),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/wiki"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 2,
+        repair_concurrency: 1,
+    };
+    let s1 = Source {
+        index: 1,
+        url: "https://example.org/p1".into(),
+        title: "Latency Study".into(),
+        snippet: "Measured latency is 12 ms.".into(),
+        excerpt: "Measured latency is 12 ms across 100 runs.".into(),
+    };
+    let mut exec_summary = "Summary accurately states measured latency is 12 ms [1].".to_string();
+    let mut chapters_md = vec![
+        ("Alpha".to_string(), "Chapter claims 99 ms [1].".to_string()),
+        ("Beta".to_string(), "Beta states 12 ms [1].".to_string()),
+    ];
+    let chap_reports = vec![
+        CritiqueReport {
+            passed: false,
+            issues: vec!["Chapter claims 99 ms instead of 12 ms [1].".into()],
+            summary: "1 defect".into(),
+        },
+        CritiqueReport {
+            passed: true,
+            issues: Vec::new(),
+            summary: "No factual defects found.".into(),
+        },
+    ];
+    let sum_report = CritiqueReport {
+        passed: true,
+        issues: Vec::new(),
+        summary: "No factual defects found.".into(),
+    };
+    let combined = crate::critique::combine_critique_reports(&chap_reports, &sum_report);
+    let bundle = crate::critique::DeepCritiqueBundle {
+        chapter_reports: chap_reports,
+        summary_report: sum_report,
+        combined,
+    };
+    let client = build_http_client();
+    let (final_rep, repaired) = crate::repair::run_bounded_repair_loop(
+        &client,
+        &cfg,
+        "Latency Study",
+        &mut exec_summary,
+        &mut chapters_md,
+        &[vec![s1.clone()], vec![s1.clone()]],
+        &[s1],
+        bundle,
+    )
+    .await;
+    server.abort();
+    let _ = fs::remove_dir_all(&vault);
+
+    assert!(repaired);
+    assert!(final_rep.passed);
+    let cr = critique_prompts.lock().unwrap().clone();
+    assert_eq!(
+        cr.len(),
+        1,
+        "must only re-critique modified Chapter 1 and skip unchanged passing Executive Summary: {cr:?}"
+    );
+    assert!(cr[0].contains("(Chapter 1/2:"));
+}
+
+#[test]
+fn test_deep_output_and_history_include_phase_timings_and_ts() {
+    let entry = build_history_entry(
+        "job-timing-1",
+        Some("Timing Label"),
+        Some("cli"),
+        "Test topic",
+        "ai-and-ml",
+        "verified",
+        1.0,
+        12,
+        42.5,
+        "/tmp/note.md",
+        1_798_140_000,
+    );
+    assert_eq!(entry["finished_at"], 1_798_140_000);
+    assert_eq!(entry["ts"], 1_798_140_000);
+
+    let timings = PhaseTimingsMs {
+        outline_ms: 100,
+        search_fetch_extract_ms: 200,
+        chapter_synth_ms: 300,
+        exec_summary_ms: 400,
+        critique_ms: 500,
+        repair_ms: 600,
+        novelty_ms: 700,
+    };
+    let val = serde_json::to_value(&timings).expect("PhaseTimingsMs serializes");
+    assert_eq!(val["outline_ms"], 100);
+    assert_eq!(val["search_fetch_extract_ms"], 200);
+    assert_eq!(val["chapter_synth_ms"], 300);
+    assert_eq!(val["exec_summary_ms"], 400);
+    assert_eq!(val["critique_ms"], 500);
+    assert_eq!(val["repair_ms"], 600);
+    assert_eq!(val["novelty_ms"], 700);
+}
+
+#[tokio::test]
+async fn test_repair_loop_keeps_improved_chapter_even_if_exec_summary_does_not_improve() {
+    let ch_repair_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sum_repair_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let crc = Arc::clone(&ch_repair_count);
+    let src = Arc::clone(&sum_repair_count);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let crc = Arc::clone(&crc);
+            let src = Arc::clone(&src);
+            tokio::spawn(async move {
+                let Some((_m, target, body)) = read_http_request(&mut s).await else {
+                    return;
+                };
+                if target.starts_with("/primary/v1/chat/completions") {
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let prompt = req_json
+                        .pointer("/messages/1/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content = if prompt.starts_with("[Repair Chapter 1/2]") {
+                        crc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        "FIXED_CHAPTER_1: Factorization time is 12.0 s with >=50 GMRES iterations [1].".to_string()
+                    } else if prompt.starts_with("[Repair Summary]") {
+                        let n = src.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            "BAD_SUMMARY_V2: Runtime is 12.0 s with 50 GMRES iterations [1].".to_string()
+                        } else {
+                            "FIXED_SUMMARY_V3: Factorization time is 12.0 s with >=50 GMRES iterations [1].".to_string()
+                        }
+                    } else if prompt.starts_with("[Critique]") && prompt.contains("(Chapter 1/2:") {
+                        if prompt.contains("FIXED_CHAPTER_1") {
+                            json!({"passed": true, "issues": [], "summary": "No factual defects found."}).to_string()
+                        } else {
+                            json!({"passed": false, "issues": ["Ch1 says runtime instead of factorization time [1]."], "summary": "1 defect"}).to_string()
+                        }
+                    } else if prompt.starts_with("[Critique]") && prompt.contains("(Executive Summary)") {
+                        if prompt.contains("FIXED_SUMMARY_V3") {
+                            json!({"passed": true, "issues": [], "summary": "No factual defects found."}).to_string()
+                        } else if prompt.contains("BAD_SUMMARY_V2") {
+                            json!({"passed": false, "issues": ["Summary says runtime instead of factorization time [1].", "Summary drops >= qualifier on 50 GMRES iterations [1].", "Summary adds ungrounded speedup [1]."], "summary": "3 defects"}).to_string()
+                        } else {
+                            json!({"passed": false, "issues": ["Summary says runtime instead of factorization time [1].", "Summary drops >= qualifier on 50 GMRES iterations [1]."], "summary": "2 defects"}).to_string()
+                        }
+                    } else {
+                        "ok".to_string()
+                    };
+                    let resp = json!({"choices": [{"message": {"content": content}}]});
+                    write_http_response(&mut s, "application/json", &resp.to_string()).await;
+                }
+            });
+        }
+    });
+
+    let vault = temp_vault_dir("per_comp_repair");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/fast/v1/chat/completions"),
+        fast_model: "fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/primary/v1/chat/completions"),
+        primary_model: "primary".into(),
+        primary_llm_api_key: None,
+        critic_model: "primary".into(),
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("live.json"),
+        history_path: vault.join("history.json"),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/wiki"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 2,
+        repair_concurrency: 1,
+    };
+    let s1 = Source {
+        index: 1,
+        url: "https://arxiv.org/abs/2106.09877".into(),
+        title: "HIFIR".into(),
+        snippet: "Factorization time is 12.0 s with >=50 GMRES iterations.".into(),
+        excerpt: "Factorization time is 12.0 s with >=50 GMRES iterations; GMRES timing omitted.".into(),
+    };
+    let mut exec_summary = "INITIAL_BAD_SUMMARY: Runtime is 12.0 s with 50 GMRES iterations [1].".to_string();
+    let mut chapters_md = vec![
+        ("Alpha".to_string(), "INITIAL_BAD_CH1: Runtime is 12.0 s [1].".to_string()),
+        ("Beta".to_string(), "Passing beta [1].".to_string()),
+    ];
+    let chap_reports = vec![
+        CritiqueReport {
+            passed: false,
+            issues: vec!["Ch1 says runtime instead of factorization time [1].".into()],
+            summary: "1 defect".into(),
+        },
+        CritiqueReport {
+            passed: true,
+            issues: Vec::new(),
+            summary: "No factual defects found.".into(),
+        },
+    ];
+    let sum_report = CritiqueReport {
+        passed: false,
+        issues: vec![
+            "Summary says runtime instead of factorization time [1].".into(),
+            "Summary drops >= qualifier on 50 GMRES iterations [1].".into(),
+        ],
+        summary: "2 defects".into(),
+    };
+    let combined = crate::critique::combine_critique_reports(&chap_reports, &sum_report);
+    let bundle = crate::critique::DeepCritiqueBundle {
+        chapter_reports: chap_reports,
+        summary_report: sum_report,
+        combined,
+    };
+    let client = build_http_client();
+    let (final_rep, repaired) = crate::repair::run_bounded_repair_loop(
+        &client,
+        &cfg,
+        "HIFIR Benchmark",
+        &mut exec_summary,
+        &mut chapters_md,
+        &[vec![s1.clone()], vec![s1.clone()]],
+        &[s1],
+        bundle,
+    )
+    .await;
+    server.abort();
+    let _ = fs::remove_dir_all(&vault);
+
+    assert!(repaired);
+    assert!(final_rep.passed, "expected final pass after keeping Ch1 in pass 1 and fixing summary in pass 2, got: {final_rep:?}");
+    assert!(chapters_md[0].1.contains("FIXED_CHAPTER_1"));
+    assert!(exec_summary.contains("FIXED_SUMMARY_V3"));
+    assert_eq!(
+        ch_repair_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Chapter 1 was already fixed in pass 1 and must NOT be re-repaired in pass 2"
+    );
+    assert_eq!(
+        sum_repair_count.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "Executive Summary should be repaired in pass 1 (rejected) and pass 2 (accepted)"
+    );
+}
+
+#[tokio::test]
+async fn test_seeded_arxiv_synthesizes_canonical_fallback_when_atom_api_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut s).await;
+                use tokio::io::AsyncWriteExt;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let client = build_http_client();
+    let mut cfg =
+        federated::FederatedConfig::from_sources(Path::new("/tmp"), |_| None, "http://127.0.0.1:1");
+    cfg.enabled = true;
+    cfg.arxiv_base_url = format!("http://{addr}/api/query");
+    cfg.timeout = Duration::from_secs(2);
+    let ids = vec!["2504.19599".to_string()];
+
+    let out = arxiv::fetch_seeded_arxiv_candidates(&client, &cfg, &ids).await;
+    assert_eq!(out.len(), 1, "must synthesize canonical fallback when Atom API returns 503");
+    assert_eq!(out[0].canonical_url, "https://arxiv.org/abs/2504.19599");
+    assert_eq!(out[0].provider.as_deref(), Some("arxiv"));
+
+    // Disabled federated config must still return empty.
+    cfg.enabled = false;
+    let out_disabled = arxiv::fetch_seeded_arxiv_candidates(&client, &cfg, &ids).await;
+    assert!(out_disabled.is_empty());
+
+    server.abort();
+}

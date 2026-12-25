@@ -43,7 +43,9 @@ impl MockServer {
                     _ => "Error",
                 };
                 let response = if status == 304 || status == 302 {
-                    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
                 } else {
                     format!(
                         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nETag: \"test-etag\"\r\nLast-Modified: Mon, 22 Dec 2025 12:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -192,9 +194,11 @@ async fn test_poll_conditional_http_and_search_fts5_with_recency() {
     let reqs = server.requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 3);
     assert!(reqs[0].contains("GET /feed.xml"));
-    assert!(reqs[1]
-        .to_ascii_lowercase()
-        .contains("if-none-match: \"test-etag\""));
+    assert!(
+        reqs[1]
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"test-etag\"")
+    );
 
     let results = search_pulse(&db_path, "WireGuard MTU", 5, 1_766_500_100);
     assert!(!results.is_empty());
@@ -467,7 +471,11 @@ fn test_p1_4_rejects_non_http_link_schemes() {
 <item><title>Valid</title><link>https://example.org/safe</link><guid>ok-1</guid></item>
 </channel></rss>"#;
     let entries = parse_feed_xml(xml, "Fallback");
-    assert_eq!(entries.len(), 1, "only valid https link must pass: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "only valid https link must pass: {entries:?}"
+    );
     assert_eq!(entries[0].url, "https://example.org/safe");
 
     let atom = r#"<?xml version="1.0"?>
@@ -476,7 +484,11 @@ fn test_p1_4_rejects_non_http_link_schemes() {
 <entry><title>Good Atom</title><link rel="alternate" href="http://example.org/atom-ok"/><id>good-atom</id></entry>
 </feed>"#;
     let atom_entries = parse_feed_xml(atom, "Fallback");
-    assert_eq!(atom_entries.len(), 1, "only valid http Atom link must pass: {atom_entries:?}");
+    assert_eq!(
+        atom_entries.len(),
+        1,
+        "only valid http Atom link must pass: {atom_entries:?}"
+    );
     assert_eq!(atom_entries[0].url, "http://example.org/atom-ok");
 }
 
@@ -578,7 +590,11 @@ fn test_p2_4_nested_entry_does_not_close_outer_entry() {
 </entry>
 </feed>"#;
     let entries = parse_feed_xml(atom, "Fallback");
-    assert_eq!(entries.len(), 1, "outer entry must survive nested <entry>: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "outer entry must survive nested <entry>: {entries:?}"
+    );
     assert_eq!(entries[0].title, "Outer Entry");
     assert_eq!(entries[0].url, "https://example.org/outer");
     assert!(entries[0].summary.contains("Outer summary text"));
@@ -670,17 +686,28 @@ async fn test_p1_4_dns_rebinding_pinning_and_rejection() {
     };
     let fetched = fetch_feed_once_with_resolver(&feed, None, None, true, 0, &resolver).await;
     let _ = server.handle.join();
-    assert!(fetched.error.is_none(), "unexpected fetch error: {:?}", fetched.error);
+    assert!(
+        fetched.error.is_none(),
+        "unexpected fetch error: {:?}",
+        fetched.error
+    );
     assert_eq!(fetched.status, Some(200));
     assert!(fetched.body.as_deref().unwrap_or("").contains("Pinned OK"));
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "must resolve exactly once per hop");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "must resolve exactly once per hop"
+    );
 
     // 2. DNS rebinding to RFC1918 / metadata address on second poll or redirect hop must be rejected.
     let evil_resolver = |_host: String, _port: u16| async {
         Ok(vec!["169.254.169.254:80".parse::<SocketAddr>().unwrap()])
     };
     let blocked = fetch_feed_once_with_resolver(&feed, None, None, true, 0, &evil_resolver).await;
-    assert!(blocked.error.is_some(), "rebound metadata IP must be blocked");
+    assert!(
+        blocked.error.is_some(),
+        "rebound metadata IP must be blocked"
+    );
     assert!(blocked.body.is_none());
 }
 
@@ -719,7 +746,10 @@ async fn test_p2_4_pulse_poll_exits_nonzero_on_total_failure() {
         "--json".to_string(),
     ];
     let code = run_pulse_poll(&args, false).await;
-    assert_eq!(code, 1, "pulse poll must exit non-zero when 100% of feeds fail");
+    assert_eq!(
+        code, 1,
+        "pulse poll must exit non-zero when 100% of feeds fail"
+    );
     assert_eq!(
         poll_exit_code(
             2,

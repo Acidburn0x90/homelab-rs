@@ -591,7 +591,9 @@ pub(crate) async fn run_bounded_repair_loop(
             )
             .await;
             let new_defects = bundle_unclamped_defect_count(&bundle);
-            let accepted = bundle.combined.passed || new_defects == 0 || new_defects < prev_defects;
+            let crit_err = is_critic_error_or_skip(&bundle.combined);
+            let accepted = !crit_err
+                && (bundle.combined.passed || new_defects == 0 || new_defects < prev_defects);
             if !accepted {
                 *exec_summary = prev_exec_summary;
                 chapters_md.clone_from_slice(&prev_chapters);

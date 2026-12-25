@@ -149,6 +149,10 @@ pub(crate) fn escape_untrusted_draft_tags(s: &str) -> String {
         b"</untrusted_draft",
         b"<untrusted_sources",
         b"</untrusted_sources",
+        b"<system",
+        b"</system",
+        b"<tool_call",
+        b"</tool_call",
     ];
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());

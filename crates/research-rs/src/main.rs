@@ -3,6 +3,7 @@ mod arxiv_excerpt;
 mod critique;
 mod federated;
 mod http_retry;
+mod pulse;
 mod repair;
 mod source_filter;
 use critique::{apply_critique_gate, run_blind_critique, run_deep_symmetric_critique};
@@ -515,17 +516,53 @@ pub fn select_search_engines(topic: &str, domain: &str) -> &'static str {
         "ebpf",
         "write amplification",
     ];
+    const WEB_DEV_KEYWORDS: &[&str] = &[
+        "css",
+        "html",
+        "javascript",
+        "typescript",
+        "webapi",
+        "web api",
+        "dom api",
+        "document object model",
+        "fetch api",
+        "browser api",
+        "service worker",
+        "webgl",
+        "webgpu",
+        "wasm",
+        "webassembly",
+        "node.js",
+        "next.js",
+        "react.js",
+        "reactjs",
+        "react component",
+        "react hooks",
+        "web component",
+        "mdn",
+    ];
+    let is_web_dev = WEB_DEV_KEYWORDS.iter().any(|kw| tl.contains(kw));
     if domain == "ai-and-ml"
         || domain == "agentic-engineering"
         || domain == "math-and-simulations"
         || domain == "math-and-theory"
         || AI_KEYWORDS.iter().any(|kw| tl.contains(kw))
     {
-        "openalex,arxiv,huggingface,hackernews,wikipedia"
+        if is_web_dev {
+            "openalex,arxiv,huggingface,hackernews,mdn,wikipedia"
+        } else {
+            "openalex,arxiv,huggingface,hackernews,wikipedia"
+        }
     } else if domain == "systems-and-hardware" || domain == "networking-and-protocols" {
-        "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
+        if is_web_dev {
+            "mdn,arch linux wiki,stackoverflow,hackernews,mankier,wikipedia"
+        } else {
+            "arch linux wiki,stackoverflow,hackernews,mankier,wikipedia"
+        }
+    } else if is_web_dev {
+        "openalex,mdn,hackernews,stackoverflow,wikipedia"
     } else {
-        "openalex,hackernews,mdn,stackoverflow,wikipedia"
+        "openalex,hackernews,stackoverflow,wikipedia"
     }
 }
 
@@ -1936,6 +1973,81 @@ async fn concurrent_search_and_dedup_inner(
                 let query = aq.clone();
                 join_set.spawn(async move {
                     (idx, federated::crossref_search(&c, &fcfg, &query).await)
+                });
+            }
+        }
+        if route.europepmc {
+            let epmc_queries: Vec<String> = if academic_facets.is_empty() {
+                fed_queries.iter().take(1).cloned().collect()
+            } else {
+                academic_facets.clone()
+            };
+            for aq in epmc_queries {
+                let idx = next_batch_idx;
+                next_batch_idx += 1;
+                let c = client.clone();
+                let fcfg = fed_cfg.clone();
+                join_set.spawn(async move {
+                    (idx, federated::europepmc_search(&c, &fcfg, &aq).await)
+                });
+            }
+        }
+        // Zero-quota native MediaWiki providers (Wikipedia always, Wikinews for non-local queries).
+        if route.wikipedia
+            && let Some(q0) = fed_queries.first()
+        {
+            let idx = next_batch_idx;
+            next_batch_idx += 1;
+            let c = client.clone();
+            let fcfg = fed_cfg.clone();
+            let query = q0.clone();
+            join_set.spawn(async move {
+                let wiki = fcfg.wikipedia_api_url.clone();
+                (
+                    idx,
+                    federated::mediawiki_search(
+                        &c, &fcfg, &wiki, &query, "wikipedia", "Wikipedia",
+                    )
+                    .await,
+                )
+            });
+        }
+        if route.wikinews
+            && let Some(q0) = fed_queries.first()
+        {
+            let idx = next_batch_idx;
+            next_batch_idx += 1;
+            let c = client.clone();
+            let fcfg = fed_cfg.clone();
+            let query = q0.clone();
+            join_set.spawn(async move {
+                let wiki = fcfg.wikinews_api_url.clone();
+                (
+                    idx,
+                    federated::mediawiki_search(
+                        &c, &fcfg, &wiki, &query, "wikinews", "Wikinews",
+                    )
+                    .await,
+                )
+            });
+        }
+        // Local SQLite FTS5 pulse index lookup (no network, sub-5ms on warm cache).
+        if route.pulse {
+            let query = fed_queries
+                .first()
+                .cloned()
+                .unwrap_or_else(|| topic.trim().to_string());
+            if !query.trim().is_empty() {
+                let idx = next_batch_idx;
+                next_batch_idx += 1;
+                let fcfg = fed_cfg.clone();
+                join_set.spawn(async move {
+                    let hits = tokio::task::spawn_blocking(move || {
+                        federated::pulse_local_search(&fcfg, &query)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (idx, hits)
                 });
             }
         }
@@ -5069,7 +5181,10 @@ fn print_help() {
            research-rs ground <query> [--limit N] [--json]\n\
            research-rs brief <question> [--max-sources 6] [--domain <slug>] [--critique] [--novelty-diff] [--json]\n\
            research-rs deep <topic> [--project <slug>] [--vault <dir>] [--sections 3] [--domain <slug>] [--max-repair-chapters 3] [--repair-concurrency 1] [--job-id <id>] [--label <label>] [--source <source>] [--critique] [--novelty-diff] [--json]\n\
-           research-rs cite <note_path> [--format bibtex|apa|ieee] [--json]"
+           research-rs cite <note_path> [--format bibtex|apa|ieee] [--json]\n\
+           research-rs pulse poll [--feeds <path>] [--db <path>] [--json]\n\
+           research-rs pulse query <query> [--limit N] [--db <path>] [--json]\n\
+           research-rs pulse stats [--db <path>] [--json]"
     );
 }
 
@@ -5088,6 +5203,7 @@ async fn main() {
         "brief" => cmd_brief(&cfg, &args[1..]).await,
         "deep" => cmd_deep(&cfg, &args[1..]).await,
         "cite" => cmd_cite(&args[1..]),
+        "pulse" => pulse::cmd_pulse(&args[1..]).await,
         other => {
             eprintln!("research-rs: unknown subcommand '{other}'");
             print_help();
@@ -6456,11 +6572,11 @@ mod tests {
     fn test_select_search_engines_by_domain_and_keywords() {
         assert_eq!(
             select_search_engines("Linux sched_ext scheduler tuning", "systems-and-hardware"),
-            "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
+            "arch linux wiki,stackoverflow,hackernews,mankier,wikipedia"
         );
         assert_eq!(
             select_search_engines("WireGuard MTU tuning", "networking-and-protocols"),
-            "arch linux wiki,stackoverflow,mdn,hackernews,mankier,wikipedia"
+            "arch linux wiki,stackoverflow,hackernews,mankier,wikipedia"
         );
         assert_eq!(
             select_search_engines("FlashAttention quantization", "ai-and-ml"),
@@ -6472,7 +6588,15 @@ mod tests {
         );
         assert_eq!(
             select_search_engines("Ghidra decompiler scripts", "security-and-re"),
-            "openalex,hackernews,mdn,stackoverflow,wikipedia"
+            "openalex,hackernews,stackoverflow,wikipedia"
+        );
+        assert_eq!(
+            select_search_engines("Linux sched_ext CSS bpf", "systems-and-hardware"),
+            "mdn,arch linux wiki,stackoverflow,hackernews,mankier,wikipedia"
+        );
+        assert_eq!(
+            select_search_engines("JavaScript fetch API CORS error", "general"),
+            "openalex,mdn,hackernews,stackoverflow,wikipedia"
         );
     }
 

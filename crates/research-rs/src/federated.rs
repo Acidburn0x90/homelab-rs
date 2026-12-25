@@ -7,15 +7,18 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::time::UNIX_EPOCH;
 use url::Url;
 
 pub(crate) const FEDERATED_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const EUROPEPMC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const EARLY_BARRIER_RAW_CANDIDATES: usize = 100;
 pub(crate) const EARLY_BARRIER_PROVIDERS: usize = 3;
 pub(crate) const EARLY_BARRIER_GRACE: Duration = Duration::from_millis(450);
 const MAX_SNIPPET_CHARS: usize = 700;
+pub(crate) const DEFAULT_OPENALEX_MAILTO: &str = "research-rs@localhost";
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct RetrievalStats {
@@ -35,6 +38,10 @@ pub(crate) struct FederatedRoute {
     pub(crate) arxiv: bool,
     pub(crate) crossref: bool,
     pub(crate) hn_algolia: bool,
+    pub(crate) wikipedia: bool,
+    pub(crate) wikinews: bool,
+    pub(crate) europepmc: bool,
+    pub(crate) pulse: bool,
     pub(crate) brave: bool,
 }
 
@@ -46,6 +53,10 @@ pub(crate) struct FederatedConfig {
     pub(crate) arxiv_base_url: String,
     pub(crate) crossref_base_url: String,
     pub(crate) hn_base_url: String,
+    pub(crate) wikipedia_api_url: String,
+    pub(crate) wikinews_api_url: String,
+    pub(crate) europepmc_base_url: String,
+    pub(crate) pulse_db_path: Option<PathBuf>,
     pub(crate) brave_base_url: String,
     pub(crate) brave_api_key: Option<String>,
     pub(crate) timeout: Duration,
@@ -70,9 +81,24 @@ impl FederatedConfig {
             get_env("RESEARCH_FEDERATED_PROVIDERS").as_deref(),
             searxng_url,
         );
-        let openalex_mailto = get_env("RESEARCH_OPENALEX_MAILTO")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let openalex_mailto = Some(
+            get_env("RESEARCH_OPENALEX_MAILTO")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_OPENALEX_MAILTO.to_string()),
+        );
+        let pulse_db_path = Some(
+            get_env("RESEARCH_PULSE_DB")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    home.join(".local")
+                        .join("state")
+                        .join("atlas")
+                        .join("pulse.db")
+                }),
+        );
         let brave_api_key = get_env("BRAVE_SEARCH_API_KEY")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -93,6 +119,11 @@ impl FederatedConfig {
             arxiv_base_url: "https://export.arxiv.org/api/query".to_string(),
             crossref_base_url: "https://api.crossref.org/works".to_string(),
             hn_base_url: "https://hn.algolia.com/api/v1/search".to_string(),
+            wikipedia_api_url: "https://en.wikipedia.org/w/api.php".to_string(),
+            wikinews_api_url: "https://en.wikinews.org/w/api.php".to_string(),
+            europepmc_base_url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+                .to_string(),
+            pulse_db_path,
             brave_base_url: "https://api.search.brave.com/res/v1/web/search".to_string(),
             brave_api_key,
             timeout: FEDERATED_TIMEOUT,
@@ -133,6 +164,20 @@ fn polite_user_agent(mailto: Option<&str>) -> String {
         Some(addr) => format!("research-rs/0.1 (mailto:{addr})"),
         None => "research-rs/0.1 (academic-federated-retrieval)".to_string(),
     }
+}
+
+/// Removes `site:domain` / `-site:domain` search operators before forwarding a query to
+/// structured APIs whose engines do not understand web-search operators.
+pub(crate) fn strip_site_operators(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|tok| {
+            let low = tok.to_ascii_lowercase();
+            let without_negation = low.strip_prefix('-').unwrap_or(&low);
+            !without_negation.starts_with("site:")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(crate) fn extract_arxiv_id(raw_url: &str) -> Option<String> {
@@ -465,6 +510,10 @@ pub(crate) fn route_federated_providers(
         arxiv: !is_local_ops,
         crossref: !is_local_ops,
         hn_algolia: true,
+        wikipedia: true,
+        wikinews: !is_local_ops,
+        europepmc: !is_local_ops,
+        pulse: true,
         brave: has_brave,
     }
 }
@@ -1021,7 +1070,7 @@ fn select_top_tokens(tokens: &[(u8, usize, String)], max_terms: usize) -> String
 /// Deterministically distills long natural-language prompts into compact high-signal
 /// academic search queries so OpenAlex/Crossref avoid 0-hit multi-term AND cliffs.
 pub(crate) fn concise_academic_query(query: &str, max_terms: usize) -> String {
-    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(&strip_site_operators(query));
     let trimmed = stripped.trim();
     if trimmed.is_empty() || max_terms == 0 {
         return String::new();
@@ -1040,7 +1089,7 @@ pub(crate) fn concise_academic_query(query: &str, max_terms: usize) -> String {
 /// Splits long cross-domain academic prompts into up to 2 complementary keyword facets
 /// (each <= `max_terms_per_facet`) so academic APIs retrieve papers covering both sub-topics.
 pub(crate) fn distill_academic_facets(query: &str, max_terms_per_facet: usize) -> Vec<String> {
-    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(&strip_site_operators(query));
     let trimmed = stripped.trim();
     if trimmed.is_empty() || max_terms_per_facet == 0 {
         return Vec::new();
@@ -1084,7 +1133,7 @@ pub(crate) fn distill_academic_facets(query: &str, max_terms_per_facet: usize) -
 /// distilled into Boolean facet pairs `(all:t1 AND all:t2) OR (all:t3 AND all:t4)` so
 /// arXiv's parser does not bind `all:` solely to a leading filler verb like `Survey`.
 pub(crate) fn build_arxiv_search_query(query: &str) -> String {
-    let stripped = crate::arxiv::strip_arxiv_designators_from_query(query);
+    let stripped = crate::arxiv::strip_arxiv_designators_from_query(&strip_site_operators(query));
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1421,6 +1470,268 @@ pub(crate) async fn crossref_search(
     out
 }
 
+fn mediawiki_article_url(api_url: &str, title: &str) -> Option<String> {
+    let mut url = Url::parse(api_url).ok()?;
+    url.set_path(&format!("/wiki/{}", title.replace(' ', "_")));
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+pub(crate) async fn mediawiki_search(
+    client: &Client,
+    cfg: &FederatedConfig,
+    api_base_url: &str,
+    query: &str,
+    provider: &str,
+    label: &str,
+) -> Vec<SearchCandidate> {
+    let query = strip_site_operators(query);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Ok(mut url) = Url::parse(api_base_url) else {
+        return Vec::new();
+    };
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("action", "query")
+            .append_pair("list", "search")
+            .append_pair("srsearch", &query)
+            .append_pair("srlimit", "10")
+            .append_pair("format", "json")
+            .append_pair("srprop", "snippet|timestamp");
+    }
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry(provider, cfg.timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(cfg.timeout)
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    let val: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[research-rs] {provider} JSON parse error: {e}");
+            return Vec::new();
+        }
+    };
+    let Some(items) = val.pointer("/query/search").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(title) = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|t| collapse_and_cap(t, 280))
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let Some(canonical_url) = mediawiki_article_url(api_base_url, &title) else {
+            continue;
+        };
+        let snippet_raw = item
+            .get("snippet")
+            .and_then(Value::as_str)
+            .map(|s| html_to_clean_text(s, MAX_SNIPPET_CHARS))
+            .unwrap_or_default();
+        let snippet = if snippet_raw.is_empty() {
+            format!("{label} article: {title}")
+        } else {
+            collapse_and_cap(&snippet_raw, MAX_SNIPPET_CHARS)
+        };
+        let publication_year = item
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(0..4))
+            .and_then(|y| y.parse::<u32>().ok());
+        out.push(SearchCandidate {
+            canonical_url,
+            title,
+            snippet,
+            provider: Some(provider.to_string()),
+            citation_count: None,
+            hn_points: None,
+            corroboration_count: 1,
+            doi: None,
+            publication_year,
+        });
+    }
+    out
+}
+
+fn is_valid_europepmc_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn europepmc_search_url(base: &str, query: &str) -> Option<Url> {
+    let mut url = Url::parse(base).ok()?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("query", query)
+            .append_pair("format", "json")
+            .append_pair("pageSize", "20")
+            // lite omits abstracts but avoids the multi-second core payload; snippet falls back to metadata.
+            .append_pair("resultType", "lite");
+    }
+    Some(url)
+}
+
+pub(crate) async fn europepmc_search(
+    client: &Client,
+    cfg: &FederatedConfig,
+    query: &str,
+) -> Vec<SearchCandidate> {
+    let query = strip_site_operators(query);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let Some(url) = europepmc_search_url(&cfg.europepmc_base_url, &query) else {
+        return Vec::new();
+    };
+    let timeout = cfg.timeout.max(EUROPEPMC_TIMEOUT);
+    let ua = polite_user_agent(cfg.openalex_mailto.as_deref());
+    let Some(bytes) =
+        send_get_capped_with_retry("europepmc", timeout, MAX_SEARCH_BODY_BYTES, || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::USER_AGENT, &ua)
+                .timeout(timeout)
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    let val: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[research-rs] europepmc JSON parse error: {e}");
+            return Vec::new();
+        }
+    };
+    let Some(items) = val
+        .pointer("/resultList/result")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let doi = item
+            .get("doi")
+            .and_then(Value::as_str)
+            .and_then(normalize_doi);
+        let pmcid = item
+            .get("pmcid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_europepmc_segment(s));
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_europepmc_segment(s));
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_europepmc_segment(s));
+        let raw_url = pmcid
+            .map(|p| format!("https://europepmc.org/articles/{p}"))
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")))
+            .or_else(|| {
+                source
+                    .zip(id)
+                    .map(|(s, i)| format!("https://europepmc.org/article/{s}/{i}"))
+            });
+        let Some(canonical_url) =
+            raw_url.and_then(|u| normalize_candidate_url(&u, doi.as_deref()))
+        else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|t| collapse_and_cap(&html_to_clean_text(t, 280), 280))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| canonical_url.clone());
+        let citation_count = item.get("citedByCount").and_then(Value::as_u64);
+        let publication_year = item
+            .get("pubYear")
+            .and_then(Value::as_str)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .or_else(|| {
+                item.get("pubYear")
+                    .and_then(Value::as_u64)
+                    .and_then(|y| u32::try_from(y).ok())
+            });
+        let mut snippet = item
+            .get("abstractText")
+            .and_then(Value::as_str)
+            .map(|raw| {
+                let clean = html_to_clean_text(raw, MAX_SNIPPET_CHARS);
+                clean
+                    .strip_prefix("Abstract ")
+                    .or_else(|| clean.strip_prefix("ABSTRACT "))
+                    .unwrap_or(&clean)
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        if snippet.is_empty() {
+            let authors = item
+                .get("authorString")
+                .and_then(Value::as_str)
+                .map(|raw| collapse_and_cap(&html_to_clean_text(raw, 160), 160))
+                .filter(|a| !a.is_empty());
+            let meta = match (publication_year, citation_count) {
+                (Some(y), Some(c)) => format!("Europe PMC paper ({y}, {c} citations)"),
+                (Some(y), None) => format!("Europe PMC paper ({y})"),
+                (None, Some(c)) => format!("Europe PMC paper ({c} citations)"),
+                (None, None) => "Europe PMC paper".to_string(),
+            };
+            snippet = match authors {
+                Some(a) => format!("{a}: {meta}: {title}"),
+                None => format!("{meta}: {title}"),
+            };
+        }
+        out.push(SearchCandidate {
+            canonical_url,
+            title,
+            snippet,
+            provider: Some("europepmc".to_string()),
+            citation_count,
+            hn_points: None,
+            corroboration_count: 1,
+            doi,
+            publication_year,
+        });
+    }
+    out
+}
+
+pub(crate) fn pulse_local_search(cfg: &FederatedConfig, query: &str) -> Vec<SearchCandidate> {
+    let Some(db_path) = cfg.pulse_db_path.as_deref() else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    crate::pulse::search_pulse(db_path, query, 8, now)
+}
+
 pub(crate) fn concise_hn_query(topic: &str, fallback_query: &str) -> String {
     const HN_STOPWORDS: &[&str] = &[
         "the",
@@ -1455,11 +1766,11 @@ pub(crate) fn concise_hn_query(topic: &str, fallback_query: &str) -> String {
         "metrics",
         "reduction",
     ];
-    let base = if !topic.trim().is_empty() {
+    let base = strip_site_operators(if !topic.trim().is_empty() {
         topic.trim()
     } else {
         fallback_query.trim()
-    };
+    });
     let words: Vec<&str> = base.split_whitespace().collect();
     if words.len() <= 4 {
         return words.join(" ");
@@ -1483,12 +1794,16 @@ pub(crate) async fn hn_algolia_search(
     cfg: &FederatedConfig,
     query: &str,
 ) -> Vec<SearchCandidate> {
+    let query = strip_site_operators(query);
+    if query.is_empty() {
+        return Vec::new();
+    }
     let Ok(mut url) = Url::parse(&cfg.hn_base_url) else {
         return Vec::new();
     };
     {
         let mut qp = url.query_pairs_mut();
-        qp.append_pair("query", query)
+        qp.append_pair("query", &query)
             .append_pair("tags", "story")
             .append_pair("hitsPerPage", "20");
     }
@@ -2411,6 +2726,10 @@ mod tests {
             arxiv_base_url: "http://127.0.0.1:1".to_string(),
             crossref_base_url: cr_url,
             hn_base_url: hn_url,
+            wikipedia_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            wikinews_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            europepmc_base_url: "http://127.0.0.1:1/search".to_string(),
+            pulse_db_path: None,
             brave_base_url: brave_url,
             brave_api_key: None,
             timeout: Duration::from_secs(3),
@@ -3414,6 +3733,10 @@ mod tests {
             arxiv_base_url: ax_url,
             crossref_base_url: cr_url,
             hn_base_url: hn_url,
+            wikipedia_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            wikinews_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            europepmc_base_url: "http://127.0.0.1:1/search".to_string(),
+            pulse_db_path: None,
             brave_base_url: "http://127.0.0.1:1".to_string(),
             brave_api_key: None,
             timeout: Duration::from_secs(3),
@@ -3560,6 +3883,10 @@ mod tests {
             arxiv_base_url: ax_url,
             crossref_base_url: cr_url,
             hn_base_url: hn_url,
+            wikipedia_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            wikinews_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            europepmc_base_url: "http://127.0.0.1:1/search".to_string(),
+            pulse_db_path: None,
             brave_base_url: "http://127.0.0.1:1".to_string(),
             brave_api_key: None,
             timeout: Duration::from_secs(5),
@@ -3744,6 +4071,10 @@ mod tests {
             arxiv_base_url: ax_url,
             crossref_base_url: cr_url,
             hn_base_url: hn_url,
+            wikipedia_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            wikinews_api_url: "http://127.0.0.1:1/w/api.php".to_string(),
+            europepmc_base_url: "http://127.0.0.1:1/search".to_string(),
+            pulse_db_path: None,
             brave_base_url: "http://127.0.0.1:1".to_string(),
             brave_api_key: None,
             timeout: Duration::from_secs(3),
@@ -3950,6 +4281,210 @@ mod tests {
         assert!(distill_academic_facets("", 3).is_empty());
         assert_eq!(build_arxiv_search_query("   "), "");
         assert_eq!(concise_academic_query("the and for with", 3), "the and for");
+    }
+
+    #[test]
+    fn test_strip_site_operators_removes_site_tokens_case_insensitively() {
+        assert_eq!(
+            strip_site_operators("site:mdn.io WireGuard MTU -SITE:reddit.com tuning"),
+            "WireGuard MTU tuning"
+        );
+        assert_eq!(strip_site_operators("site:example.com"), "");
+        assert_eq!(
+            strip_site_operators("prefix site:example.com"),
+            "prefix"
+        );
+        // site: stripping is applied before academic query distillation.
+        assert_eq!(
+            concise_academic_query("site:reddit.com WireGuard tunnel throughput", 4),
+            "WireGuard tunnel throughput"
+        );
+        assert!(!build_arxiv_search_query("site:example.com WireGuard tunnel").contains("site"));
+        assert_eq!(
+            concise_hn_query("site:news.ycombinator.com WireGuard MTU tuning", ""),
+            "WireGuard MTU tuning"
+        );
+    }
+
+    #[test]
+    fn test_route_includes_zero_quota_providers() {
+        let academic = route_federated_providers("speculative decoding LLM", "ai-and-ml", false);
+        assert!(academic.wikipedia);
+        assert!(academic.wikinews);
+        assert!(academic.europepmc);
+        assert!(academic.pulse);
+        let local = route_federated_providers("Arch Linux Hyprland screen sharing fix", "systems-and-hardware", false);
+        assert!(!local.openalex);
+        assert!(local.wikipedia);
+        assert!(!local.wikinews);
+        assert!(!local.europepmc);
+        assert!(local.pulse);
+    }
+
+    #[tokio::test]
+    async fn test_mediawiki_search_parses_wikipedia_and_wikinews() {
+        let body = json!({
+            "query": { "search": [{
+                "title": "WireGuard",
+                "pageid": 12345,
+                "snippet": "<span class=\"searchmatch\">WireGuard</span> is a &lt;b&gt;VPN&lt;/b&gt; protocol.",
+                "timestamp": "2025-02-03T04:05:06Z"
+            }]}
+        })
+        .to_string();
+        let (base, hits, handle) = spawn_mock_http("200 OK", "application/json", body).await;
+        let mut cfg = test_federated_config(&base, &base, &base);
+        cfg.wikipedia_api_url = format!("{base}/w/api.php");
+        let client = build_http_client();
+        let out = mediawiki_search(&client, &cfg, &cfg.wikipedia_api_url, "site:example.com WireGuardVPN", "wikipedia", "Wikipedia").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].provider.as_deref(), Some("wikipedia"));
+        assert_eq!(out[0].title, "WireGuard");
+        assert!(out[0].canonical_url.contains("/wiki/WireGuard"), "url={}", out[0].canonical_url);
+        assert!(out[0].snippet.contains("VPN") && !out[0].snippet.contains("<span"));
+        assert_eq!(out[0].publication_year, Some(2025));
+        handle.abort();
+    }
+
+    #[test]
+    fn test_europepmc_search_url_uses_lite_result_type() {
+        let url = europepmc_search_url("https://example.test/search", "malaria vaccine")
+            .expect("valid base url");
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("query").map(String::as_str), Some("malaria vaccine"));
+        assert_eq!(params.get("format").map(String::as_str), Some("json"));
+        assert_eq!(params.get("pageSize").map(String::as_str), Some("20"));
+        assert_eq!(params.get("resultType").map(String::as_str), Some("lite"));
+    }
+
+    #[tokio::test]
+    async fn test_europepmc_search_parses_lite_results_and_strips_site_operator() {
+        // Shape returned by EuropePMC resultType=lite: no abstractText, includes authorString.
+        let body = json!({
+            "resultList": { "result": [
+                {
+                    "id": "PPR123",
+                    "source": "PPR",
+                    "pmid": "12345678",
+                    "pmcid": "PMC7654321",
+                    "doi": "10.1000/xyz",
+                    "title": "WireGuard VPN throughput study",
+                    "authorString": "Doe J, Roe R.",
+                    "journalTitle": "J Netw",
+                    "pubYear": "2024",
+                    "citedByCount": 17
+                },
+                {
+                    "id": "MED999",
+                    "source": "MED",
+                    "pmcid": "PMC0000002",
+                    "title": "WireGuard MTU measurement",
+                    "authorString": "Smith A.",
+                    "pubYear": "2023",
+                    "citedByCount": 4
+                }
+            ]}
+        })
+        .to_string();
+        let (base, hits, handle) = spawn_mock_http("200 OK", "application/json", body).await;
+        let mut cfg = test_federated_config(&base, &base, &base);
+        cfg.europepmc_base_url = format!("{base}/search");
+        let client = build_http_client();
+        let out = europepmc_search(&client, &cfg, "site:reddit.com WireGuard VPN throughput").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].provider.as_deref(), Some("europepmc"));
+        assert_eq!(out[0].title, "WireGuard VPN throughput study");
+        assert_eq!(out[0].citation_count, Some(17));
+        assert_eq!(out[0].publication_year, Some(2024));
+        assert_eq!(out[0].canonical_url, "https://europepmc.org/articles/PMC7654321");
+        assert_eq!(out[0].doi.as_deref(), Some("10.1000/xyz"));
+        assert!(out[0].snippet.contains("Doe J, Roe R."), "snippet={}", out[0].snippet);
+        assert!(out[0].snippet.contains("2024"));
+        assert!(out[0].snippet.contains("WireGuard VPN throughput study"));
+        assert_eq!(out[1].canonical_url, "https://europepmc.org/articles/PMC0000002");
+        assert_eq!(out[1].publication_year, Some(2023));
+        assert!(out[1].snippet.contains("Smith A."), "snippet={}", out[1].snippet);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_p2_4_europepmc_rejects_invalid_id_charset() {
+        let body = json!({
+            "resultList": { "result": [
+                {
+                    "pmcid": "../../evil?x=1",
+                    "title": "Path traversal pmcid"
+                },
+                {
+                    "pmcid": "PMC123/../../admin#frag",
+                    "doi": "10.1000/valid-fallback",
+                    "title": "Bad pmcid falls back to valid DOI"
+                },
+                {
+                    "source": "../bad",
+                    "id": "123",
+                    "title": "Bad source traversal"
+                },
+                {
+                    "source": "MED",
+                    "id": "12345?inject=1",
+                    "title": "Bad id query injection"
+                },
+                {
+                    "source": "MED",
+                    "id": "12345678",
+                    "title": "Valid MED article"
+                }
+            ]}
+        })
+        .to_string();
+        let (base, _hits, handle) = spawn_mock_http("200 OK", "application/json", body).await;
+        let mut cfg = test_federated_config(&base, &base, &base);
+        cfg.europepmc_base_url = format!("{base}/search");
+        let client = build_http_client();
+        let out = europepmc_search(&client, &cfg, "WireGuard").await;
+        handle.abort();
+        let urls: Vec<&str> = out.iter().map(|c| c.canonical_url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://doi.org/10.1000/valid-fallback",
+                "https://europepmc.org/article/MED/12345678",
+            ],
+            "invalid EuropePMC pmcid/source/id segments must be rejected: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn test_pulse_local_search_missing_db_is_empty() {
+        let missing = std::env::temp_dir().join(format!("pulse-missing-{}.db", std::process::id()));
+        let _ = fs::remove_file(&missing);
+        let out = crate::pulse::search_pulse(&missing, "WireGuard MTU", 5, 1_700_000_000);
+        assert!(out.is_empty());
+        assert!(!missing.exists(), "read path must not create the database");
+    }
+
+    fn test_federated_config(base: &str, _ax: &str, _cr: &str) -> FederatedConfig {
+        FederatedConfig {
+            enabled: true,
+            openalex_base_url: base.to_string(),
+            openalex_mailto: Some("research-rs@localhost".to_string()),
+            arxiv_base_url: base.to_string(),
+            crossref_base_url: base.to_string(),
+            hn_base_url: base.to_string(),
+            brave_base_url: format!("{base}/brave"),
+            brave_api_key: None,
+            wikipedia_api_url: format!("{base}/wikipedia"),
+            wikinews_api_url: format!("{base}/wikinews"),
+            europepmc_base_url: format!("{base}/europepmc"),
+            pulse_db_path: None,
+            timeout: Duration::from_secs(3),
+            early_barrier_raw: EARLY_BARRIER_RAW_CANDIDATES,
+            early_barrier_providers: EARLY_BARRIER_PROVIDERS,
+            early_barrier_grace: EARLY_BARRIER_GRACE,
+        }
     }
 
     mod extra;

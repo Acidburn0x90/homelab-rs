@@ -131,7 +131,7 @@ pub(crate) fn is_transient_chat_send_error(err: &reqwest::Error) -> bool {
 
 const MAX_GET_ATTEMPTS: usize = 3;
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
     let yoe = y - era * 400;
@@ -172,7 +172,7 @@ pub(crate) fn parse_retry_after_ms(retry_after: Option<&str>) -> Option<u64> {
     };
     let year = parts[3].parse::<i64>().ok()?;
     let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3 || !(1..=31).contains(&day) {
+    if hms.len() != 3 || !(1900..=9999).contains(&year) || !(1..=31).contains(&day) {
         return None;
     }
     let hour = hms[0].parse::<i64>().ok()?;
@@ -181,8 +181,9 @@ pub(crate) fn parse_retry_after_ms(retry_after: Option<&str>) -> Option<u64> {
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
     }
-    let target_unix =
-        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let target_unix = days_from_civil(year, month, day)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     Some(
         ((target_unix - now_unix).max(0) as u64)
@@ -211,6 +212,30 @@ fn compute_retry_delay(
     Duration::from_millis(base_ms.saturating_add(jitter_ms).min(cap_ms))
 }
 
+pub(crate) async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("content-length {len} exceeds {max_bytes}B cap"));
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(format!("body exceeded {max_bytes}B cap"));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(buf),
+            Err(e) => return Err(format!("stream read error: {e}")),
+        }
+    }
+}
+
 pub(crate) async fn send_get_capped_with_retry(
     provider: &str,
     req_timeout: Duration,
@@ -218,7 +243,7 @@ pub(crate) async fn send_get_capped_with_retry(
     build_req: impl Fn() -> RequestBuilder,
 ) -> Option<Vec<u8>> {
     for attempt in 0..MAX_GET_ATTEMPTS {
-        let mut resp = match build_req().send().await {
+        let resp = match build_req().send().await {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[research-rs] {provider} request failed: {e}");
@@ -246,27 +271,11 @@ pub(crate) async fn send_get_capped_with_retry(
             eprintln!("[research-rs] {provider} HTTP {code}");
             return None;
         }
-        if let Some(len) = resp.content_length()
-            && len > max_bytes as u64
-        {
-            eprintln!("[research-rs] {provider} content-length {len} exceeds {max_bytes}B cap");
-            return None;
-        }
-        let mut buf = Vec::new();
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if buf.len().saturating_add(chunk.len()) > max_bytes {
-                        eprintln!("[research-rs] {provider} body exceeded {max_bytes}B cap");
-                        return None;
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(None) => return Some(buf),
-                Err(e) => {
-                    eprintln!("[research-rs] {provider} stream read error: {e}");
-                    return None;
-                }
+        match read_response_capped(resp, max_bytes).await {
+            Ok(buf) => return Some(buf),
+            Err(msg) => {
+                eprintln!("[research-rs] {provider} {msg}");
+                return None;
             }
         }
     }

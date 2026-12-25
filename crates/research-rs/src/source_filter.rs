@@ -103,6 +103,33 @@ pub(crate) fn is_off_topic_web_dev_candidate(
         .any(|marker| hay.contains(marker))
 }
 
+fn contains_word_boundary(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(slice) = hay.get(search_from..) {
+        let Some(rel) = slice.find(needle) else {
+            break;
+        };
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = hay
+            .get(..start)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = hay
+            .get(end..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// Rejects candidates that match ONLY short all-alpha acronyms (e.g. `FDM`)
 /// from a topic with >= 2 ordinary terms and zero ordinary word overlap,
 /// unless the candidate is an explicitly pinned arXiv ID from the topic.
@@ -141,7 +168,7 @@ pub(crate) fn is_acronym_collision_candidate(topic: &str, cand: &SearchCandidate
         format!("{} {} {}", cand.title, cand.canonical_url, cand.snippet).to_ascii_lowercase();
     let matched_entities: Vec<&String> = entities
         .iter()
-        .filter(|tok| hay.contains(tok.as_str()))
+        .filter(|tok| contains_word_boundary(&hay, tok.as_str()))
         .collect();
     if matched_entities.is_empty() {
         return false;
@@ -154,7 +181,7 @@ pub(crate) fn is_acronym_collision_candidate(topic: &str, cand: &SearchCandidate
     }
     let ordinary_hits = ordinary_tokens
         .iter()
-        .filter(|tok| hay.contains(tok.as_str()))
+        .filter(|tok| contains_word_boundary(&hay, tok.as_str()))
         .count();
     ordinary_hits == 0
 }

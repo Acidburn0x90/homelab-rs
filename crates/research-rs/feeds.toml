@@ -1,0 +1,324 @@
+# Pulse feed list — vetted public RSS/Atom feeds for the local research-rs FTS5 index.
+# Curated for zero-quota, zero-auth polling: systems, security, AI/ML, science, and homelab.
+# Keep this list to public HTTPS endpoints only; SSRF validation rejects private/loopback hosts.
+
+[[feeds]]
+name = "Rust Blog"
+url = "https://blog.rust-lang.org/feed.xml"
+category = "systems"
+
+[[feeds]]
+name = "This Week in Rust"
+url = "https://this-week-in-rust.org/rss.xml"
+category = "systems"
+
+[[feeds]]
+name = "LWN Headlines"
+url = "https://lwn.net/headlines/rss"
+category = "systems"
+
+[[feeds]]
+name = "Planet Kernel"
+url = "https://planet.kernel.org/rss20.xml"
+category = "kernel"
+
+[[feeds]]
+name = "Phoronix"
+url = "https://www.phoronix.com/rss.php"
+category = "hardware"
+
+[[feeds]]
+name = "Linux Foundation Blog"
+url = "https://www.linuxfoundation.org/blog/rss.xml"
+category = "systems"
+
+[[feeds]]
+name = "Fedora Magazine"
+url = "https://fedoramagazine.org/feed/"
+category = "systems"
+
+[[feeds]]
+name = "Arch Linux News"
+url = "https://archlinux.org/feeds/news/"
+category = "systems"
+
+[[feeds]]
+name = "Ubuntu Blog"
+url = "https://ubuntu.com/blog/feed"
+category = "systems"
+
+[[feeds]]
+name = "Kubernetes Blog"
+url = "https://kubernetes.io/feed.xml"
+category = "homelab"
+
+[[feeds]]
+name = "CNCF Blog"
+url = "https://www.cncf.io/feed/"
+category = "homelab"
+
+[[feeds]]
+name = "Docker Blog"
+url = "https://www.docker.com/blog/feed/"
+category = "homelab"
+
+[[feeds]]
+name = "The New Stack"
+url = "https://thenewstack.io/feed/"
+category = "homelab"
+
+[[feeds]]
+name = "Hackaday"
+url = "https://hackaday.com/blog/feed/"
+category = "hardware"
+
+[[feeds]]
+name = "Adafruit Blog"
+url = "https://blog.adafruit.com/feed/"
+category = "hardware"
+
+[[feeds]]
+name = "CNX Software"
+url = "https://www.cnx-software.com/feed/"
+category = "hardware"
+
+[[feeds]]
+name = "Raspberry Pi News"
+url = "https://www.raspberrypi.com/news/feed/"
+category = "hardware"
+
+[[feeds]]
+name = "ServeTheHome"
+url = "https://www.servethehome.com/feed/"
+category = "hardware"
+
+[[feeds]]
+name = "TechPowerUp"
+url = "https://www.techpowerup.com/rss/news"
+category = "hardware"
+
+[[feeds]]
+name = "Jeff Geerling"
+url = "https://www.jeffgeerling.com/blog.xml"
+category = "hardware"
+
+[[feeds]]
+name = "Brendan Gregg"
+url = "https://brendangregg.com/blog/rss.xml"
+category = "systems"
+
+[[feeds]]
+name = "Julia Evans"
+url = "https://jvns.ca/atom.xml"
+category = "systems"
+
+[[feeds]]
+name = "Simon Willison"
+url = "https://simonwillison.net/atom/everything/"
+category = "ai"
+
+[[feeds]]
+name = "Lobsters"
+url = "https://lobste.rs/rss"
+category = "programming"
+
+[[feeds]]
+name = "Hacker News"
+url = "https://news.ycombinator.com/rss"
+category = "programming"
+
+[[feeds]]
+name = "The Register"
+url = "https://www.theregister.com/headlines.atom"
+category = "systems"
+
+[[feeds]]
+name = "Ars Technica"
+url = "https://feeds.arstechnica.com/arstechnica/index"
+category = "systems"
+
+[[feeds]]
+name = "Ars Technica Technology"
+url = "https://feeds.arstechnica.com/arstechnica/technology-lab"
+category = "systems"
+
+[[feeds]]
+name = "Ars Technica Science"
+url = "https://feeds.arstechnica.com/arstechnica/science"
+category = "science"
+
+[[feeds]]
+name = "Cloudflare Blog"
+url = "https://blog.cloudflare.com/rss/"
+category = "networking"
+
+[[feeds]]
+name = "APNIC Blog"
+url = "https://blog.apnic.net/feed/"
+category = "networking"
+
+[[feeds]]
+name = "IETF Blog"
+url = "https://www.ietf.org/blog/feed/"
+category = "networking"
+
+[[feeds]]
+name = "Tailscale Blog"
+url = "https://tailscale.com/blog/index.xml"
+category = "networking"
+
+[[feeds]]
+name = "Netgate Blog"
+url = "https://www.netgate.com/blog/rss.xml"
+category = "networking"
+
+[[feeds]]
+name = "Krebs on Security"
+url = "https://krebsonsecurity.com/feed/"
+category = "security"
+
+[[feeds]]
+name = "BleepingComputer"
+url = "https://www.bleepingcomputer.com/feed/"
+category = "security"
+
+[[feeds]]
+name = "The Hacker News"
+url = "https://feeds.feedburner.com/TheHackersNews"
+category = "security"
+
+[[feeds]]
+name = "SANS ISC"
+url = "https://isc.sans.edu/rssfeed.xml"
+category = "security"
+
+[[feeds]]
+name = "CISA Advisories"
+url = "https://www.cisa.gov/cybersecurity-advisories/all.xml"
+category = "security"
+
+[[feeds]]
+name = "Project Zero"
+url = "https://googleprojectzero.blogspot.com/feeds/posts/default"
+category = "security"
+
+[[feeds]]
+name = "Trail of Bits"
+url = "https://blog.trailofbits.com/feed/"
+category = "security"
+
+[[feeds]]
+name = "OpenSSF"
+url = "https://openssf.org/feed/"
+category = "security"
+
+[[feeds]]
+name = "Mozilla Security"
+url = "https://blog.mozilla.org/security/feed/"
+category = "security"
+
+[[feeds]]
+name = "Microsoft Security"
+url = "https://www.microsoft.com/en-us/security/blog/feed/"
+category = "security"
+
+[[feeds]]
+name = "Android Developers"
+url = "https://android-developers.googleblog.com/feeds/posts/default"
+category = "security"
+
+[[feeds]]
+name = "arXiv cs.CR"
+url = "https://rss.arxiv.org/rss/cs.CR"
+category = "research"
+
+[[feeds]]
+name = "arXiv cs.OS"
+url = "https://rss.arxiv.org/rss/cs.OS"
+category = "research"
+
+[[feeds]]
+name = "arXiv cs.DC"
+url = "https://rss.arxiv.org/rss/cs.DC"
+category = "research"
+
+[[feeds]]
+name = "arXiv cs.LG"
+url = "https://rss.arxiv.org/rss/cs.LG"
+category = "research"
+
+[[feeds]]
+name = "arXiv cs.NI"
+url = "https://rss.arxiv.org/rss/cs.NI"
+category = "research"
+
+[[feeds]]
+name = "Hugging Face Blog"
+url = "https://huggingface.co/blog/feed.xml"
+category = "ai"
+
+[[feeds]]
+name = "Google AI Blog"
+url = "https://blog.google/technology/ai/rss/"
+category = "ai"
+
+[[feeds]]
+name = "The Gradient"
+url = "https://thegradient.pub/rss/"
+category = "ai"
+
+[[feeds]]
+name = "BAIR Blog"
+url = "https://bair.berkeley.edu/blog/feed.xml"
+category = "ai"
+
+[[feeds]]
+name = "MIT News AI"
+url = "https://news.mit.edu/rss/topic/artificial-intelligence2"
+category = "ai"
+
+[[feeds]]
+name = "NVIDIA Developer Blog"
+url = "https://developer.nvidia.com/blog/feed"
+category = "ai"
+
+[[feeds]]
+name = "Python Insider"
+url = "https://blog.python.org/feeds/posts/default"
+category = "programming"
+
+[[feeds]]
+name = "Real Python"
+url = "https://realpython.com/atom.xml"
+category = "programming"
+
+[[feeds]]
+name = "Go Blog"
+url = "https://go.dev/blog/feed.atom"
+category = "programming"
+
+[[feeds]]
+name = "IEEE Spectrum"
+url = "https://spectrum.ieee.org/feeds/feed.rss"
+category = "science"
+
+[[feeds]]
+name = "Quanta Magazine"
+url = "https://www.quantamagazine.org/feed/"
+category = "science"
+
+[[feeds]]
+name = "Nature"
+url = "https://www.nature.com/nature.rss"
+category = "science"
+
+[[feeds]]
+name = "Phys.org"
+url = "https://phys.org/rss-feed/"
+category = "science"
+
+[[feeds]]
+name = "NASA"
+url = "https://www.nasa.gov/feed/"
+category = "science"
+

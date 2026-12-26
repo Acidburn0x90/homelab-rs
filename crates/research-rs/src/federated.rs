@@ -723,6 +723,7 @@ pub(crate) fn parse_arxiv_atom(xml: &str) -> Vec<SearchCandidate> {
             corroboration_count: 1,
             doi,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1298,6 +1299,7 @@ pub(crate) async fn openalex_search(
             corroboration_count: 1,
             doi,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1465,6 +1467,7 @@ pub(crate) async fn crossref_search(
             corroboration_count: 1,
             doi,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1562,6 +1565,7 @@ pub(crate) async fn mediawiki_search(
             corroboration_count: 1,
             doi: None,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1712,6 +1716,7 @@ pub(crate) async fn europepmc_search(
             corroboration_count: 1,
             doi,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1893,6 +1898,7 @@ pub(crate) async fn hn_algolia_search(
             corroboration_count: 1,
             doi: None,
             publication_year,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -1974,6 +1980,7 @@ pub(crate) async fn brave_search(
             corroboration_count: 1,
             doi: None,
             publication_year: None,
+            provider_rank_norm: 0.0,
         });
     }
     out
@@ -2302,6 +2309,184 @@ struct MergedEntry {
     providers: HashSet<String>,
 }
 
+/// Per-provider reciprocal rank normalization in `(0.0, 1.0]`, independent of raw
+/// backend score magnitude or batch size (ImperaBench-CART federated merging).
+pub(crate) fn normalized_provider_rank(pos_in_batch: usize) -> f64 {
+    1.0 / (1.0 + pos_in_batch as f64)
+}
+
+/// Detects clearly disjoint specialist papers (e.g., RL/actor-critic, diffusion image
+/// synthesis, astrophysics/biomed hits) leaking into unrelated queries via shared generic words.
+pub(crate) fn is_domain_mismatch_candidate(
+    topic: &str,
+    _domain: &str,
+    cand: &SearchCandidate,
+) -> bool {
+    let topic_low = topic.to_ascii_lowercase();
+    let title_low = cand.title.to_ascii_lowercase();
+    const GROUPS: &[(&[&str], &[&str])] = &[
+        (
+            &[
+                "reinforcement",
+                "actor-critic",
+                "offline rl",
+                "policy gradient",
+                "q-learning",
+                "sac",
+                "ppo",
+                "mdp",
+                "bandit",
+            ],
+            &[
+                "actor-critic",
+                "offline rl",
+                "policy reuse",
+                "soft actor",
+                "reinforcement learning",
+            ],
+        ),
+        (
+            &[
+                "diffusion",
+                "image generation",
+                "video generation",
+                "text-to-image",
+                "denois",
+            ],
+            &["diffusion latent", "diffusion sampling", "text-to-image"],
+        ),
+        (
+            &[
+                "supernova",
+                "astrophys",
+                "malaria",
+                "traditional chinese medicine",
+                "plasma",
+            ],
+            &[
+                "supernova",
+                "fallback disk",
+                "malaria",
+                "traditional chinese medicine",
+                "plasma simulation",
+            ],
+        ),
+    ];
+    GROUPS.iter().any(|(topic_terms, title_markers)| {
+        !topic_terms.iter().any(|t| topic_low.contains(t))
+            && title_markers.iter().any(|m| title_low.contains(m))
+    })
+}
+
+/// Source-aware federated merge score: weights topical overlap and title hits above raw
+/// provenance magnitude, gates citation/HN boost by relevance, and incorporates normalized
+/// per-provider reciprocal rank plus domain-fit adjustment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn source_aware_merge_score(
+    entity_hits: usize,
+    total_score: usize,
+    title_hits: usize,
+    host_tier: i32,
+    provider_rank_norm: f64,
+    raw_pboost: i32,
+    off_topic_mismatch: bool,
+) -> f64 {
+    let rel_gate = if entity_hits > 0 {
+        1.0
+    } else {
+        (total_score as f64 / 3.0).clamp(0.0, 1.0)
+    };
+    let gated_pboost = raw_pboost as f64 * rel_gate;
+    let gated_rank = provider_rank_norm * if total_score >= 2 { 2.0 } else { 0.5 };
+    let mismatch_pen = if off_topic_mismatch { -8.0 } else { 0.0 };
+    (total_score as f64) * 2.0
+        + (title_hits as f64) * 1.5
+        + (host_tier as f64) * 2.0
+        + gated_pboost
+        + gated_rank
+        + mismatch_pen
+}
+
+fn strip_parenthetical_groups(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                out.push(' ');
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                out.push(' ');
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+/// Decomposes a compound or hyper-specific zero-source query into up to 2 simpler,
+/// bounded sub-queries (2..=6 core tokens each) for one bounded retry round.
+pub(crate) fn decompose_zero_source_subqueries(
+    topic: &str,
+    original_queries: &[String],
+) -> Vec<String> {
+    let seed = if !topic.trim().is_empty() {
+        topic
+    } else {
+        original_queries
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default()
+    };
+    let stripped = strip_parenthetical_groups(&crate::arxiv::strip_arxiv_designators_from_query(
+        &strip_site_operators(seed),
+    ));
+    let mut out: Vec<String> = Vec::new();
+    let matches_orig = |cand: &str| {
+        original_queries
+            .iter()
+            .any(|q| q.trim().eq_ignore_ascii_case(cand))
+    };
+
+    let normalized_clauses = stripped
+        .replace(" alongside ", "|")
+        .replace(" versus ", "|")
+        .replace(" vs. ", "|")
+        .replace(" vs ", "|")
+        .replace([':', ';', ',', '\u{2014}', '\u{2013}'], "|");
+    for clause in normalized_clauses.split('|') {
+        let tokens = extract_academic_tokens(clause);
+        let compact = select_top_tokens(&tokens, 5);
+        if compact.split_whitespace().count() >= 2
+            && !matches_orig(&compact)
+            && !out.iter().any(|e| e.eq_ignore_ascii_case(&compact))
+        {
+            out.push(compact);
+            if out.len() >= 2 {
+                return out;
+            }
+        }
+    }
+
+    if out.len() < 2 {
+        for facet in distill_academic_facets(&stripped, 4) {
+            if facet.split_whitespace().count() >= 2
+                && !matches_orig(&facet)
+                && !out.iter().any(|e| e.eq_ignore_ascii_case(&facet))
+            {
+                out.push(facet);
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn dedup_and_merge_candidates(
     batches: Vec<(usize, Vec<SearchCandidate>)>,
     global_seen: &HashSet<String>,
@@ -2321,6 +2506,7 @@ pub(crate) fn dedup_and_merge_candidates(
     let mut rank = 0usize;
 
     for (_, list) in batches {
+        let mut batch_prov_pos: HashMap<String, usize> = HashMap::new();
         for mut cand in list {
             if crate::arxiv::is_ephemeral_arxiv_listing_url(&cand.canonical_url) {
                 continue;
@@ -2330,6 +2516,10 @@ pub(crate) fn dedup_and_merge_candidates(
                 .provider
                 .clone()
                 .unwrap_or_else(|| "searxng".to_string());
+            let prov_pos = batch_prov_pos.entry(prov.clone()).or_insert(0);
+            let prov_norm = normalized_provider_rank(*prov_pos);
+            *prov_pos += 1;
+            cand.provider_rank_norm = cand.provider_rank_norm.max(prov_norm);
             *provider_counts.entry(prov.clone()).or_insert(0) += 1;
 
             let (url_key, arxiv_key, doi_key, doc_mirror_keys) = candidate_identity_keys(&cand);
@@ -2402,6 +2592,8 @@ pub(crate) fn dedup_and_merge_candidates(
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
+                entry.cand.provider_rank_norm =
+                    entry.cand.provider_rank_norm.max(cand.provider_rank_norm);
                 entry.cand.hn_points = match (entry.cand.hn_points, cand.hn_points) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),

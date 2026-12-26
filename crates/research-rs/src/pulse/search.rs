@@ -105,6 +105,7 @@ pub(crate) fn search_pulse(
                 corroboration_count: 1,
                 doi: None,
                 publication_year: Some(year_from_epoch(ts)),
+                provider_rank_norm: 0.0,
             },
             feed_title,
         ));

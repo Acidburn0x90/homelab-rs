@@ -2945,6 +2945,7 @@ fn test_w3b_off_topic_web_dev_source_filter() {
         corroboration_count: 0,
         doi: None,
         publication_year: None,
+        provider_rank_norm: 0.0,
     };
     let mdn = cand(
         "CanvasRenderingContext2D: arc() method - MDN",
@@ -4128,4 +4129,239 @@ fn test_p2_4_escape_untrusted_tags_escapes_system_and_tool_call() {
             "unescaped tag '{tag}' remained in output: {esc_src}"
         );
     }
+}
+
+#[test]
+fn test_t3_source_aware_merging_prevents_high_citation_rl_displacement() {
+    let topic = "Comparative analysis of adversarial citation verification, claim-level grounding checks, and bounded critic-guided synthesis repair in automated research agents";
+    let batches = vec![
+        (
+            1,
+            vec![
+                SearchCandidate {
+                    canonical_url: "https://arxiv.org/abs/2301.12776".to_string(),
+                    title: "PAC-Bayesian Soft Actor-Critic Learning".to_string(),
+                    snippet: "PAC-Bayesian critic objective and critic-guided random search."
+                        .to_string(),
+                    provider: Some("openalex".to_string()),
+                    citation_count: Some(1500),
+                    ..Default::default()
+                },
+                SearchCandidate {
+                    canonical_url: "https://arxiv.org/abs/2608.30145".to_string(),
+                    title: "Understanding before verifying: Claim normalization for automated citation verification".to_string(),
+                    snippet: "Automated claim-level citation verification benchmark.".to_string(),
+                    provider: Some("openalex".to_string()),
+                    citation_count: Some(0),
+                    ..Default::default()
+                },
+            ],
+        ),
+        (
+            2,
+            vec![SearchCandidate {
+                canonical_url: "https://arxiv.org/abs/2603.17339".to_string(),
+                title: "citecheck: An MCP Server for Automated Bibliographic Verification and Repair".to_string(),
+                snippet: "Automated citation verification and repair.".to_string(),
+                provider: Some("arxiv".to_string()),
+                ..Default::default()
+            }],
+        ),
+    ];
+    let seen = HashSet::new();
+    let (merged, _, _) = federated::dedup_and_merge_candidates(batches, &seen);
+    let citecheck_norm = merged
+        .iter()
+        .find(|(_, c)| c.canonical_url.contains("2603.17339"))
+        .map(|(_, c)| c.provider_rank_norm)
+        .unwrap();
+    let rl_norm = merged
+        .iter()
+        .find(|(_, c)| c.canonical_url.contains("2301.12776"))
+        .map(|(_, c)| c.provider_rank_norm)
+        .unwrap();
+    assert!(
+        (citecheck_norm - rl_norm).abs() < 1e-9 && citecheck_norm > 0.9,
+        "rank-0 across different providers must normalize equally: citecheck={citecheck_norm}, rl={rl_norm}"
+    );
+    let ranked = rank_and_filter_candidates(topic, "agentic-engineering", merged, 2);
+    let urls: Vec<&str> = ranked.iter().map(|c| c.canonical_url.as_str()).collect();
+    assert!(
+        !urls.contains(&"https://arxiv.org/abs/2301.12776"),
+        "off-topic high-citation RL paper displaced topic-matched sources: {urls:?}"
+    );
+    assert!(urls.contains(&"https://arxiv.org/abs/2608.30145"));
+    assert!(urls.contains(&"https://arxiv.org/abs/2603.17339"));
+}
+
+#[test]
+fn test_t3_decompose_zero_source_subqueries_bounded_and_simplified() {
+    let topic = "Synthesize AIDE^2: Recursive self-improvement of AI research agents (arXiv:2609.26457, Weco AI) alongside Rethinking the Evaluation of Harness Evolution for Agents (arXiv:2607.12227): dual-loop outer harness optimization against hidden held-out test suites";
+    let orig = vec![topic.to_string()];
+    let subs = federated::decompose_zero_source_subqueries(topic, &orig);
+    assert!(
+        !subs.is_empty() && subs.len() <= 2,
+        "expected 1..=2 sub-queries, got: {subs:?}"
+    );
+    for sq in &subs {
+        assert!(sq.split_whitespace().count() >= 2, "too short: {sq}");
+        assert!(sq.split_whitespace().count() <= 6, "too long: {sq}");
+        assert!(!sq.contains("arXiv:"), "should strip arXiv tag: {sq}");
+        assert!(
+            !sq.contains('(') && !sq.contains(')'),
+            "should strip parens: {sq}"
+        );
+        assert!(
+            !sq.eq_ignore_ascii_case(topic),
+            "must simplify original query"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_t3_zero_source_triggers_decomposed_retry_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hit_count_srv = hit_count.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hc = hit_count_srv.clone();
+            tokio::spawn(async move {
+                let Some((_method, target, _body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                let n = hc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = if n == 0 || !target.starts_with("/search?") || !target.contains("AIDE2")
+                {
+                    json!({ "results": [] }).to_string()
+                } else {
+                    json!({
+                        "results": [{
+                            "url": "https://arxiv.org/abs/2609.26457",
+                            "title": "AIDE2 Recursive Self-Improvement of AI Research Agents",
+                            "content": "Outer harness optimization against held-out test suites."
+                        }]
+                    })
+                    .to_string()
+                };
+                write_http_response(&mut stream, "application/json", &body).await;
+            });
+        }
+    });
+
+    let fed_cfg = FederatedConfig {
+        enabled: true,
+        openalex_base_url: format!("{base}/oa"),
+        openalex_mailto: None,
+        arxiv_base_url: format!("{base}/ax"),
+        crossref_base_url: format!("{base}/cr"),
+        hn_base_url: format!("{base}/hn"),
+        wikipedia_api_url: format!("{base}/wiki"),
+        wikinews_api_url: format!("{base}/wn"),
+        europepmc_base_url: format!("{base}/epmc"),
+        pulse_db_path: None,
+        brave_base_url: format!("{base}/brave"),
+        brave_api_key: None,
+        timeout: Duration::from_millis(300),
+        early_barrier_raw: federated::EARLY_BARRIER_RAW_CANDIDATES,
+        early_barrier_providers: federated::EARLY_BARRIER_PROVIDERS,
+        early_barrier_grace: federated::EARLY_BARRIER_GRACE,
+    };
+    let client = build_http_client();
+    let mut seen = HashSet::new();
+    let topic = "Analyze AIDE2: recursive self-improvement of AI research agents alongside harness evaluation";
+    let (selected, stats) = concurrent_search_and_dedup_with_federated(
+        &client,
+        &base,
+        None,
+        topic,
+        "agentic-engineering",
+        &[topic.to_string()],
+        "yahoo",
+        4,
+        &mut seen,
+        &fed_cfg,
+    )
+    .await;
+    assert_eq!(
+        selected.len(),
+        1,
+        "expected retry recovery, stats={stats:?}"
+    );
+    assert!(hit_count.load(std::sync::atomic::Ordering::SeqCst) > 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_t3_blind_critique_short_circuits_before_llm_on_citecheck_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let llm_calls_srv = llm_calls.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = llm_calls_srv.clone();
+            tokio::spawn(async move {
+                let Some(_) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = json!({"choices":[{"message":{"content":"{\"passed\":true,\"issues\":[],\"summary\":\"ok\"}"}}]});
+                write_http_response(&mut stream, "application/json", &resp.to_string()).await;
+            });
+        }
+    });
+    let vault = temp_vault_dir("t3_citecheck_shortcircuit");
+    let cfg = Config {
+        fast_llm_url: format!("{base}/v1/chat/completions"),
+        fast_model: "mock-fast".into(),
+        fast_llm_api_key: None,
+        primary_llm_url: format!("{base}/v1/chat/completions"),
+        primary_model: "mock-primary".into(),
+        primary_llm_api_key: None,
+        critic_model: "mock-critic".into(),
+        router_url: None,
+        router_api_key: None,
+        status_path: vault.join("status.json"),
+        history_path: vault.join("history.json"),
+        searxng_url: base.clone(),
+        offline_wiki_url: base.clone(),
+        wiki_api_url: format!("{base}/wiki"),
+        atlas_dir: vault.clone(),
+        max_repair_chapters: 1,
+        repair_concurrency: 1,
+    };
+    let sources = vec![Source {
+        index: 1,
+        url: "https://arxiv.org/abs/2603.17339".into(),
+        title: "citecheck: Bibliographic Verification".into(),
+        snippet: "Validates metadata.".into(),
+        excerpt: "citecheck validates bibliographic metadata.".into(),
+    }];
+    let client = build_http_client();
+    let rep = run_blind_critique(
+        &client,
+        &cfg,
+        "Citation verification",
+        "Claim backed by nonexistent source [9].",
+        &sources,
+    )
+    .await;
+    assert!(!rep.passed);
+    assert!(rep.summary.starts_with("Deterministic citecheck flagged"));
+    assert_eq!(
+        llm_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "blind critic LLM must not be invoked when deterministic citecheck fails"
+    );
+    server.abort();
 }

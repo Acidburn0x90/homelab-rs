@@ -339,6 +339,10 @@ pub(crate) async fn run_blind_critique(
             summary: "Critique skipped: zero sources retrieved".to_string(),
         };
     }
+    let precheck = crate::citecheck::precheck_citations(synthesis_body, sources);
+    if !precheck.passed {
+        return precheck;
+    }
     let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
     let safe_topic = escape_untrusted_draft_tags(topic);
     let draft_ctx = wrap_untrusted_draft(truncate_chars(synthesis_body.trim(), 9500));
@@ -374,6 +378,10 @@ pub(crate) async fn critique_single_chapter(
     own_sources: &[Source],
     all_sources: &[Source],
 ) -> CritiqueReport {
+    let precheck = crate::citecheck::precheck_citations(chapter_body, all_sources);
+    if !precheck.passed {
+        return precheck;
+    }
     let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
     let safe_topic = escape_untrusted_draft_tags(topic);
     let sym_sources = collect_symmetric_sources(chapter_body, own_sources, all_sources);
@@ -403,6 +411,10 @@ pub(crate) async fn critique_exec_summary(
     chapters_md: &[(String, String)],
     all_sources: &[Source],
 ) -> CritiqueReport {
+    let precheck = crate::citecheck::precheck_citations(exec_summary, all_sources);
+    if !precheck.passed {
+        return precheck;
+    }
     let short_topic = escape_untrusted_draft_tags(&short_topic_label(topic));
     let safe_topic = escape_untrusted_draft_tags(topic);
     let joined_chapters = chapters_md

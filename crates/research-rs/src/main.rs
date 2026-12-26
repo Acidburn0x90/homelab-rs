@@ -1,5 +1,6 @@
 mod arxiv;
 mod arxiv_excerpt;
+mod citecheck;
 mod critique;
 mod federated;
 mod http_retry;
@@ -655,6 +656,7 @@ pub(crate) struct SearchCandidate {
     pub(crate) corroboration_count: usize,
     pub(crate) doi: Option<String>,
     pub(crate) publication_year: Option<u32>,
+    pub(crate) provider_rank_norm: f64,
 }
 
 pub(crate) fn build_http_client() -> Client {
@@ -1364,6 +1366,7 @@ fn is_generic_hyphenated_modifier(lower: &str) -> bool {
         "based"
             | "driven"
             | "assisted"
+            | "guided"
             | "level"
             | "aware"
             | "oriented"
@@ -1619,10 +1622,12 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
     max_total_per_host: usize,
 ) -> Vec<SearchCandidate> {
     struct ScoredCandidate {
+        mismatch: bool,
         entity_hits: usize,
-        total_score: usize,
+        merge_score: f64,
         tier: i32,
         pboost: i32,
+        provider_rank_norm: f64,
         rank: usize,
         academic_eligible: bool,
         host_key: String,
@@ -1665,6 +1670,8 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         }
         let (entity_hits, total_score) =
             topic_relevance_detail(topic, &cand.title, &cand.canonical_url, &cand.snippet);
+        let title_hits = topic_relevance_detail(topic, &cand.title, "", "").1;
+        let mismatch = federated::is_domain_mismatch_candidate(topic, domain, &cand);
         let host = Url::parse(&cand.canonical_url)
             .ok()
             .and_then(|u| {
@@ -1673,8 +1680,10 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
             })
             .unwrap_or_default();
         let tier = source_host_tier(&host);
-        let academic_eligible =
-            is_peer_reviewed_academic_candidate(&cand, &host) && total_score >= 3 && tier >= 0;
+        let academic_eligible = !mismatch
+            && is_peer_reviewed_academic_candidate(&cand, &host)
+            && total_score >= 3
+            && tier >= 0;
         if has_topic_entities
             && domain != "ai-and-ml"
             && domain != "agentic-engineering"
@@ -1688,11 +1697,23 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         }
         let host_key = host.strip_prefix("www.").unwrap_or(&host).to_string();
         let pboost = provenance_boost(&cand);
-        scored.push(ScoredCandidate {
+        let provider_rank_norm = cand.provider_rank_norm;
+        let merge_score = federated::source_aware_merge_score(
             entity_hits,
             total_score,
+            title_hits,
+            tier,
+            provider_rank_norm,
+            pboost,
+            mismatch,
+        );
+        scored.push(ScoredCandidate {
+            mismatch,
+            entity_hits,
+            merge_score,
             tier,
             pboost,
+            provider_rank_norm,
             rank,
             academic_eligible,
             host_key,
@@ -1701,23 +1722,22 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
     }
 
     let cmp_scored = |a: &ScoredCandidate, b: &ScoredCandidate| {
-        b.entity_hits
-            .cmp(&a.entity_hits)
-            .then_with(|| {
-                (b.total_score as i32 + b.tier * 2 + b.pboost)
-                    .cmp(&(a.total_score as i32 + a.tier * 2 + a.pboost))
-            })
+        a.mismatch
+            .cmp(&b.mismatch)
+            .then_with(|| b.entity_hits.cmp(&a.entity_hits))
+            .then_with(|| b.merge_score.total_cmp(&a.merge_score))
             .then_with(|| b.tier.cmp(&a.tier))
             .then_with(|| b.pboost.cmp(&a.pboost))
+            .then_with(|| b.provider_rank_norm.total_cmp(&a.provider_rank_norm))
             .then_with(|| a.rank.cmp(&b.rank))
     };
 
-    if has_topic_entities && scored.iter().any(|s| s.entity_hits > 0) {
+    if has_topic_entities && scored.iter().any(|s| s.entity_hits > 0 && !s.mismatch) {
         scored.sort_by(cmp_scored);
         let mut primary: Vec<ScoredCandidate> = Vec::new();
         let mut academic_fallback: Vec<ScoredCandidate> = Vec::new();
         for item in scored {
-            if item.entity_hits > 0 {
+            if item.entity_hits > 0 && !item.mismatch {
                 primary.push(item);
             } else if item.academic_eligible {
                 academic_fallback.push(item);
@@ -1764,8 +1784,8 @@ pub(crate) fn rank_and_filter_candidates_with_host_budget(
         return pinned_out;
     }
 
-    if scored.iter().any(|s| s.total_score >= 1) {
-        scored.retain(|s| s.total_score >= 1);
+    if scored.iter().any(|s| !s.mismatch && s.merge_score > 0.0) {
+        scored.retain(|s| !s.mismatch && s.merge_score > 0.0);
     }
     scored.sort_by(cmp_scored);
     let (selected, _) = select_with_soft_host_cap(
@@ -1843,7 +1863,7 @@ pub(crate) async fn concurrent_search_and_dedup_with_federated(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn concurrent_search_and_dedup_inner(
+async fn collect_federated_round(
     client: &Client,
     searxng_url: &str,
     searxng_api_key: Option<&str>,
@@ -1851,26 +1871,9 @@ async fn concurrent_search_and_dedup_inner(
     domain: &str,
     queries: &[String],
     engines: &str,
-    max_sources: usize,
-    global_seen: &mut HashSet<String>,
-    mut global_host_counts: Option<&mut HashMap<String, usize>>,
-    max_total_per_host: usize,
     fed_cfg: &FederatedConfig,
-) -> (Vec<SearchCandidate>, RetrievalStats) {
-    let started = Instant::now();
-    let explicit_arxiv_ids: Vec<String> = arxiv::extract_explicit_arxiv_ids_from_text(topic)
-        .into_iter()
-        .filter(|id| {
-            !global_seen.contains(&format!("arxiv:{id}"))
-                && !global_seen.contains(&format!("https://arxiv.org/abs/{id}"))
-        })
-        .collect();
-    let seeded_arxiv = if fed_cfg.enabled && !explicit_arxiv_ids.is_empty() {
-        arxiv::fetch_seeded_arxiv_candidates(client, fed_cfg, &explicit_arxiv_ids).await
-    } else {
-        Vec::new()
-    };
-
+    seeded_arxiv: Vec<SearchCandidate>,
+) -> (Vec<(usize, Vec<SearchCandidate>)>, bool) {
     let mut join_set = JoinSet::new();
     let mut next_batch_idx = 1usize;
     for q in queries {
@@ -2118,9 +2121,74 @@ async fn concurrent_search_and_dedup_inner(
         }
     }
     batches.sort_by_key(|(idx, _)| *idx);
+    (batches, early_cutoff)
+}
 
-    let (unique_cands, raw_candidates, provider_counts) =
+#[allow(clippy::too_many_arguments)]
+async fn concurrent_search_and_dedup_inner(
+    client: &Client,
+    searxng_url: &str,
+    searxng_api_key: Option<&str>,
+    topic: &str,
+    domain: &str,
+    queries: &[String],
+    engines: &str,
+    max_sources: usize,
+    global_seen: &mut HashSet<String>,
+    mut global_host_counts: Option<&mut HashMap<String, usize>>,
+    max_total_per_host: usize,
+    fed_cfg: &FederatedConfig,
+) -> (Vec<SearchCandidate>, RetrievalStats) {
+    let started = Instant::now();
+    let explicit_arxiv_ids: Vec<String> = arxiv::extract_explicit_arxiv_ids_from_text(topic)
+        .into_iter()
+        .filter(|id| {
+            !global_seen.contains(&format!("arxiv:{id}"))
+                && !global_seen.contains(&format!("https://arxiv.org/abs/{id}"))
+        })
+        .collect();
+    let seeded_arxiv = if fed_cfg.enabled && !explicit_arxiv_ids.is_empty() {
+        arxiv::fetch_seeded_arxiv_candidates(client, fed_cfg, &explicit_arxiv_ids).await
+    } else {
+        Vec::new()
+    };
+
+    let (batches, mut early_cutoff) = collect_federated_round(
+        client,
+        searxng_url,
+        searxng_api_key,
+        topic,
+        domain,
+        queries,
+        engines,
+        fed_cfg,
+        seeded_arxiv,
+    )
+    .await;
+
+    let (mut unique_cands, mut raw_candidates, mut provider_counts) =
         dedup_and_merge_candidates(batches, global_seen);
+
+    if raw_candidates == 0 {
+        let retry_queries = federated::decompose_zero_source_subqueries(topic, queries);
+        if !retry_queries.is_empty() {
+            let (retry_batches, retry_cutoff) = collect_federated_round(
+                client,
+                searxng_url,
+                searxng_api_key,
+                topic,
+                domain,
+                &retry_queries,
+                engines,
+                fed_cfg,
+                Vec::new(),
+            )
+            .await;
+            early_cutoff |= retry_cutoff;
+            (unique_cands, raw_candidates, provider_counts) =
+                dedup_and_merge_candidates(retry_batches, global_seen);
+        }
+    }
     let unique_candidates = unique_cands.len();
 
     let filtered = rank_and_filter_candidates_with_host_budget(
